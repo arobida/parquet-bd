@@ -278,3 +278,159 @@ test "FLOAT LIST row allocation limits fail before decoding an oversized group" 
     let invalid: Option<Vec<Option<Vec<Option<f32>>>>> = try read_float_list_column_slice(file, meta, col, 0)
     assert invalid is .None
 }
+
+priv fn list_test_page_double(repetitions: Vec<u32>, definitions: Vec<u32>, bits: Vec<u64>) -> std.bytes.Bytes fails { Error } {
+    let body = list_levels(repetitions, definitions)
+    for value in bits { body.push_u64_le(value) }
+    let file = build_minimal_parquet("element", 5, 1, 0, 0, repetitions.len().to_i64(), body, body.len().to_i32(),
+        false, 0, 0, false, [], 0, 0, false, 0, 0)
+    let meta = read_metadata_slice(file)?
+    let (_, _, start, len) = resolve_chunk_loc(meta, 0, 0, file.len())?
+    let chunk = std.bytes.Bytes.new()
+    chunk.push_bytes(file.view_of()[start..start + len])
+    chunk
+}
+
+priv fn list_test_read_double(chunk: [u8], rows: u64, values: u64, take: u64, shape: ListShape) -> Vec<Option<Vec<Option<f64>>>> fails { Error } {
+    let scratch = ListScratch { query: QueryScratch.new(), definitions: [], repetitions: [] }
+    let out: Vec<Option<Vec<Option<f64>>>> = []
+    let elements: u64 = 0
+    read_double_list_chunk(chunk, .Uncompressed, rows, values, take, shape, mut scratch, mut out, mut elements)?
+    out
+}
+
+test "DOUBLE LIST decoding handles required lists and required or nullable elements" {
+    let required = ListShape { present: 0, element: 1, defined: 1 }
+    let chunk = list_test_page_double([0, 1, 0, 0], [1, 1, 0, 1],
+        [0x3ff0000000000000, 0x4000000000000000, 0x4008000000000000])?
+    let expected: Vec<Option<Vec<Option<f64>>>> = [.Some([.Some(1.0), .Some(2.0)]), .Some([]), .Some([.Some(3.0)])]
+    assert list_test_read_double(chunk, 3, 4, 3, required)? == expected
+    let nullable_items = ListShape { present: 0, element: 1, defined: 2 }
+    let chunk = list_test_page_double([0, 1, 0, 0], [2, 1, 0, 2],
+        [0x3ff0000000000000, 0x4008000000000000])?
+    let expected: Vec<Option<Vec<Option<f64>>>> = [.Some([.Some(1.0), .None]), .Some([]), .Some([.Some(3.0)])]
+    assert list_test_read_double(chunk, 3, 4, 3, nullable_items)? == expected
+    let nullable_lists = ListShape { present: 1, element: 2, defined: 2 }
+    let chunk = list_test_page_double([0, 1, 0, 0, 0], [2, 2, 1, 0, 2],
+        [0x3ff0000000000000, 0x4000000000000000, 0x4008000000000000])?
+    let expected: Vec<Option<Vec<Option<f64>>>> = [.Some([.Some(1.0), .Some(2.0)]), .Some([]), .None, .Some([.Some(3.0)])]
+    assert list_test_read_double(chunk, 4, 5, 4, nullable_lists)? == expected
+}
+
+test "DOUBLE LIST preserves non-finite values and signed zero and bounds output" {
+    let shape = ListShape { present: 0, element: 1, defined: 1 }
+    let bits: Vec<u64> = [0x8000000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000001]
+    let chunk = list_test_page_double([0, 1, 1, 1], [1, 1, 1, 1], bits)?
+    let result = list_test_read_double(chunk, 1, 4, 1, shape)?
+    let .Some(values) = result[0] else { assert false; return }
+    for i in 0..bits.len() {
+        let .Some(value) = values[i] else { assert false; return }
+        assert std.f64.to_bits(value) == bits[i]
+    }
+    let scratch = ListScratch { query: QueryScratch.new(), definitions: [], repetitions: [] }
+    let out: Vec<Option<Vec<Option<f64>>>> = []
+    let elements = MAX_LIST_LEN
+    let limited: Option<()> = try read_double_list_chunk(chunk, .Uncompressed, 1, 4, 1, shape, mut scratch, mut out, mut elements)
+    assert limited is .None
+    assert out.is_empty()
+}
+
+test "DOUBLE LIST rejects invalid levels impossible continuations and truncated pages" {
+    let shape = ListShape { present: 1, element: 2, defined: 3 }
+    let chunk = list_test_page_double([1], [3], [0x3ff0000000000000])?
+    let result: Option<Vec<Option<Vec<Option<f64>>>>> = try list_test_read_double(chunk, 1, 1, 1, shape)
+    assert result is .None
+    let invalid_defs: [u32; 3] = [0, 1, 4]
+    for first in invalid_defs {
+        let chunk = list_test_page_double([0, 1], [first, 3], [0x3ff0000000000000])?
+        let result: Option<Vec<Option<Vec<Option<f64>>>>> = try list_test_read_double(chunk, 1, 2, 1, shape)
+        assert result is .None
+    }
+    let chunk = list_test_page_double([0, 1], [3, 0], [0x3ff0000000000000])?
+    let result: Option<Vec<Option<Vec<Option<f64>>>>> = try list_test_read_double(chunk, 1, 2, 1, shape)
+    assert result is .None
+    let chunk = list_test_page_double([2], [3], [0x3ff0000000000000])?
+    let result: Option<Vec<Option<Vec<Option<f64>>>>> = try list_test_read_double(chunk, 1, 1, 1, shape)
+    assert result is .None
+    let chunk = list_test_page_double([0, 1], [3, 3], [0x3ff0000000000000, 0x4000000000000000])?
+    for prefix in 0..chunk.len() {
+        let result: Option<Vec<Option<Vec<Option<f64>>>>> = try list_test_read_double(chunk.view_of()[0..prefix], 1, 2, 1, shape)
+        assert result is .None
+    }
+    let result: Option<Vec<Option<Vec<Option<f64>>>>> = try list_test_read_double(chunk, 2, 2, 2, shape)
+    assert result is .None
+    let extra_row = list_test_page_double([0, 0], [3, 3], [0x3ff0000000000000, 0x4000000000000000])?
+    let result: Option<Vec<Option<Vec<Option<f64>>>>> = try list_test_read_double(extra_row, 1, 2, 1, shape)
+    assert result is .None
+}
+
+test "DOUBLE LIST rejects absent duplicate and out-of-range dictionaries" {
+    let shape = ListShape { present: 1, element: 2, defined: 3 }
+    let body = list_levels([0], [3])
+    body.push_bytes([1, 2, 1])
+    let dictionary = std.bytes.Bytes.new()
+    dictionary.push_u64_le(0x3ff0000000000000)
+    let counts: [i32; 2] = [0, 1]
+    for count in counts {
+        let file = build_minimal_parquet("element", 5, 1, 0, 8, 1, body, body.len().to_i32(),
+            false, 0, 0, false, dictionary, count, 8, false, 0, 0)
+        let meta = read_metadata_slice(file)?
+        let (_, _, start, len) = resolve_chunk_loc(meta, 0, 0, file.len())?
+        let chunk = file.view_of()[start..start + len]
+        let invalid: Option<Vec<Option<Vec<Option<f64>>>>> = try list_test_read_double(chunk, 1, 1, 1, shape)
+        assert invalid is .None
+        if count == 1 {
+            let (hdr, at) = parse_page_header(chunk, 0)?
+            let duplicated = std.bytes.Bytes.new()
+            duplicated.push_bytes(chunk[0..at + hdr.compressed_page_size.to_u64()])
+            duplicated.push_bytes(chunk)
+            let invalid: Option<Vec<Option<Vec<Option<f64>>>>> = try list_test_read_double(duplicated, 1, 1, 1, shape)
+            assert invalid is .None
+        }
+    }
+}
+
+test "DOUBLE LIST shape rejects a FLOAT leaf and the row-limit guard caps rows" {
+    let file = std.enc.base64_decode_vec(LIST_FILES[0], .Standard)?
+    let meta = read_metadata_slice(file)?
+    let col = find_column(meta, "embedding")?
+    let wrong_type: Option<ListShape> = try double_list_shape(meta, col)
+    assert wrong_type is .None
+    let file = std.enc.base64_decode_vec(LIST_FILES[1], .Standard)?
+    let meta = read_metadata_slice(file)?
+    let col = find_column(meta, "embedding")?
+    meta.row_groups[0].num_rows = (MAX_LIST_LEN + 1).to_i64()
+    let .Some(stored) = meta.row_groups[0].columns[col].meta_data else { assert false; return }
+    let column = stored.clone()
+    column.num_values = meta.row_groups[0].num_rows
+    meta.row_groups[0].columns[col].meta_data = .Some(column)
+    let invalid: Option<Vec<Option<Vec<Option<f64>>>>> = try read_double_list_column_slice(file, meta, col, 0)
+    assert invalid is .None
+}
+
+// PyArrow 22.0.0: list<float64> embedding column, plain V1 and dictionary V2.
+priv const DOUBLE_LIST_FILES: [str; 2] = [
+    "UEFSMRUAFSYVKiwVBBUAFQYVBhw2ACgFYWxwaGEYABERAAAAE0gCAAAABAEFAAAAYWxwaGEAAAAAFQAVOhU2LBUGFQAVBhUGHBgIAAAAAAAAAEAYCAAAAAAAAPA/FgIoCAAAAAAAAABAGAgAAAAAAADwPxERAAAAHRgCAAAAAwIDAQYEHwAJASTwPwAAAAAAAABAFQAVJhUqLBUEFQAVBhUGHDYCKAljYWbDqSDnjKsYCWNhZsOpIOeMqxERAAAAE0gCAAAAAwIJAAAAY2Fmw6kg54yrFQAVKhUuLBUGFQAVBhUGHBgIAAAAAAAACEAYCAAAAAAAAAhAFgQoCAAAAAAAAAhAGAgAAAAAAAAIQBERAAAAFVACAAAAAwQDAAAAAywAAAAAAAAACEAVABU6FT4sFQQVABUGFQYcNgAoCmxpbmUKYnJlYWsYBWFscGhhEREAAAAdcAIAAAAEAQoAAABsaW5lCmJyZWFrBQAAAGFscGhhFQAVWBVKLBUIFQAVBhUGHBgIAAAAAAAAHEAYCAAAAAAAABBAFgAoCAAAAAAAABxAGAgAAAAAAAAQQBERAAAALBQCAAAAAwoBBggIAwAFAQQQQAUHBAAUDQgkGEAAAAAAAAAcQBUEGVw1ABgGc2NoZW1hFQQAFQwlAhgEdGV4dCUATBwAAAA1AhgJZW1iZWRkaW5nFQIVBkw8AAAANQQYBGxpc3QVAgAVCiUCGAdlbGVtZW50ABYMGTwZLCYAHBUMGSUGABkYBHRleHQVAhYEFmYWaiYIPDYAKAVhbHBoYRgAEREAGRwVABUAFQIAPBYKGQYZJgAEAAAAJgAcFQoZJQYAGTgJZW1iZWRkaW5nBGxpc3QHZWxlbWVudBUCFgYWuAEWtAEmcjwYCAAAAAAAAABAGAgAAAAAAADwPxYCKAgAAAAAAAAAQBgIAAAAAAAA8D8REQAZHBUAFQAVAgA8KSYEAhlGAAIABAAAABaeAhYEJggWngIAGSwmABwVDBklBgAZGAR0ZXh0FQIWBBaAARaEASamAjw2AigJY2Fmw6kg54yrGAljYWbDqSDnjKsREQAZHBUAFQAVAgA8FhIZBhkmAgIAAAAmABwVChklBgAZOAllbWJlZGRpbmcEbGlzdAdlbGVtZW50FQIWBhaoARasASaqAzwYCAAAAAAAAAhAGAgAAAAAAAAIQBYEKAgAAAAAAAAIQBgIAAAAAAAACEAREQAZHBUAFQAVAgA8KSYEAhlGAgACAgAAABaoAhYEJqYCFrACABksJgAcFQwZJQYAGRgEdGV4dBUCFgQWjgEWkgEm1gQ8NgAoCmxpbmUKYnJlYWsYBWFscGhhEREAGRwVABUAFQIAPBYeGQYZJgAEAAAAJgAcFQoZJQYAGTgJZW1iZWRkaW5nBGxpc3QHZWxlbWVudBUCFggW1gEWyAEm6AU8GAgAAAAAAAAcQBgIAAAAAAAAEEAWACgIAAAAAAAAHEAYCAAAAAAAABBAEREAGRwVABUAFQIAPCkmBAQZRgAAAAgAAAAW5AIWBCbWBBbaAgAZHBgMQVJST1c6c2NoZW1hGKwCLy8vLy85Z0FBQUFRQUFBQUFBQUtBQXdBQmdBRkFBZ0FDZ0FBQUFBQkJBQU1BQUFBQ0FBSUFBQUFCQUFJQUFBQUJBQUFBQUlBQUFCNEFBQUFCQUFBQUtELy8vOEFBQUVNRkFBQUFDQUFBQUFFQUFBQUFRQUFBQmdBQUFBSkFBQUFaVzFpWldSa2FXNW5BQUFBbVAvLy85RC8vLzhBQUFFREVBQUFBQndBQUFBRUFBQUFBQUFBQUFRQUFBQnBkR1Z0QUFBR0FBZ0FCZ0FHQUFBQUFBQUNBQkFBRkFBSUFBWUFCd0FNQUFBQUVBQVFBQUFBQUFBQkJSQUFBQUFjQUFBQUJBQUFBQUFBQUFBRUFBQUFkR1Y0ZEFBQUFBQUVBQVFBQkFBQUFBQUFBQUE9ABggcGFycXVldC1jcHAtYXJyb3cgdmVyc2lvbiAyMi4wLjAZLBwAABwAAAAbBAAAUEFSMQ==",
+    "UEFSMRUEFRoVLEwVBBUAEgAAKLUv/SANaQAABQAAAGFscGhhAAAAABUGFQoVClwVBBUAFQQVEBUEFQASHDYAKAVhbHBoYRgAEREAAAAEAQEDAhUEFSAVMkwVBBUAEgAAKLUv/SAQgQAAAAAAAAAA8D8AAAAAAAAAQBUGFRAVEFwVBhUCFQQVEBUGFQQSHBgIAAAAAAAAAEAYCAAAAAAAAPA/FgIoCAAAAAAAAABAGAgAAAAAAADwPxERAAAAAwIDHwABAwIVBBUaFSxMFQIVABIAACi1L/0gDWkAAAkAAABjYWbDqSDnjKsVBhUKFQpcFQQVAhUEFRAVBBUAEhw2AigJY2Fmw6kg54yrGAljYWbDqSDnjKsREQAAAAMCAQIAFQQVEBUiTBUCFQASAAAotS/9IAhBAAAAAAAAAAAIQBUGFRAVEFwVBhUEFQQVEBUGFQQSHBgIAAAAAAAACEAYCAAAAAAAAAhAFgQoCAAAAAAAAAhAGAgAAAAAAAAIQBERAAAAAwQDLAABAgAVBBUuFUBMFQQVABIAACi1L/0gF7kAAAoAAABsaW5lCmJyZWFrBQAAAGFscGhhFQYVChUKXBUEFQAVBBUQFQQVABIcNgAoCmxpbmUKYnJlYWsYBWFscGhhEREAAAAEAQEDAhUEFUAVSkwVCBUAEgAAKLUv/SAg5QAAoAAAAAAAABBAABQYQAAAAAAAABxAAgArKVpwBBUGFRAVEFwVCBUAFQQVEBUEFQQSHBgIAAAAAAAAHEAYCAAAAAAAABBAFgAoCAAAAAAAABxAGAgAAAAAAAAQQBERAAAAAwoIAwID5AAVBBlcNQAYBnNjaGVtYRUEABUMJQIYBHRleHQlAEwcAAAANQIYCWVtYmVkZGluZxUCFQZMPAAAADUEGARsaXN0FQIAFQolAhgHZWxlbWVudAAWDBk8GSwmABwVDBk1AAYQGRgEdGV4dBUMFgQWigEWnAEmUCYIHDYAKAVhbHBoYRgAEREAGSwVBBUAFQIAFQAVEBUCADwWChkGGSYABAAAACYAHBUKGTUABhAZOAllbWJlZGRpbmcEbGlzdAdlbGVtZW50FQwWBhbUARbmASbyASakARwYCAAAAAAAAABAGAgAAAAAAADwPxYCKAgAAAAAAAAAQBgIAAAAAAAA8D8REQAZLBUEFQAVAgAVABUQFQIAPCkmBAIZRgACAAQAAAAW3gIWBCYIFoIDABksJgAcFQwZNQAGEBkYBHRleHQVDBYEFqQBFrYBJtIDJooDHDYCKAljYWbDqSDnjKsYCWNhZsOpIOeMqxERABksFQQVABUCABUAFRAVAgA8FhIZBhkmAgIAAAAmABwVChk1AAYQGTgJZW1iZWRkaW5nBGxpc3QHZWxlbWVudBUMFgYWxAEW1gEm/gQmwAQcGAgAAAAAAAAIQBgIAAAAAAAACEAWBCgIAAAAAAAACEAYCAAAAAAAAAhAEREAGSwVBBUAFQIAFQAVEBUCADwpJgQCGUYCAAICAAAAFugCFgQmigMWjAMAGSwmABwVDBk1AAYQGRgEdGV4dBUMFgQWsgEWxAEm8gYmlgYcNgAoCmxpbmUKYnJlYWsYBWFscGhhEREAGSwVBBUAFQIAFQAVEBUCADwWHhkGGSYABAAAACYAHBUKGTUABhAZOAllbWJlZGRpbmcEbGlzdAdlbGVtZW50FQwWCBb0ARb+ASbACCbaBxwYCAAAAAAAABxAGAgAAAAAAAAQQBYAKAgAAAAAAAAcQBgIAAAAAAAAEEAREQAZLBUEFQAVAgAVABUQFQIAPCkmBAQZRgAAAAgAAAAWpgMWBCaWBhbCAwAZHBgMQVJST1c6c2NoZW1hGKwCLy8vLy85Z0FBQUFRQUFBQUFBQUtBQXdBQmdBRkFBZ0FDZ0FBQUFBQkJBQU1BQUFBQ0FBSUFBQUFCQUFJQUFBQUJBQUFBQUlBQUFCNEFBQUFCQUFBQUtELy8vOEFBQUVNRkFBQUFDQUFBQUFFQUFBQUFRQUFBQmdBQUFBSkFBQUFaVzFpWldSa2FXNW5BQUFBbVAvLy85RC8vLzhBQUFFREVBQUFBQndBQUFBRUFBQUFBQUFBQUFRQUFBQnBkR1Z0QUFBR0FBZ0FCZ0FHQUFBQUFBQUNBQkFBRkFBSUFBWUFCd0FNQUFBQUVBQVFBQUFBQUFBQkJSQUFBQUFjQUFBQUJBQUFBQUFBQUFBRUFBQUFkR1Y0ZEFBQUFBQUVBQVFBQkFBQUFBQUFBQUE9ABggcGFycXVldC1jcHAtYXJyb3cgdmVyc2lvbiAyMi4wLjAZLBwAABwAAABfBAAAUEFSMQ==",
+]
+
+test "DOUBLE LIST reads real PyArrow plain and dictionary files with row limits" {
+    let expected: Vec<Option<Vec<Option<f64>>>> = [
+        .Some([.Some(1.0), .Some(2.0)]),
+        .Some([]),
+        .None,
+        .Some([.Some(3.0), .None]),
+        .Some([.Some(4.0), .Some(5.0)]),
+        .Some([.Some(6.0), .Some(7.0)]),
+    ]
+    for b64 in DOUBLE_LIST_FILES {
+        let file = std.enc.base64_decode_vec(b64, .Standard)?
+        let meta = read_metadata_slice(file)?
+        let col = find_column(meta, "embedding")?
+        assert read_double_list_column_slice(file, meta, col, 0)? == expected
+        let third: Vec<Option<Vec<Option<f64>>>> = [.Some([.Some(1.0), .Some(2.0)]), .Some([]), .None]
+        assert read_double_list_column_slice(file, meta, col, 3)? == third
+        let first: Vec<Option<Vec<Option<f64>>>> = [.Some([.Some(1.0), .Some(2.0)])]
+        assert read_double_list_column_slice(file, meta, col, 1)? == first
+    }
+}

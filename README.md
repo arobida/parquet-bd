@@ -48,6 +48,7 @@ Other entry points over `[u8]`:
 - `parquet_bd.read_utf8_column_slice(file, meta, col_idx, limit)` — owned `Vec<Option<str>>` for a flat `BYTE_ARRAY` column, with UTF-8 validation and nulls preserved. `limit` counts input rows; 0 reads all. Supports plain and dictionary values, V1/V2 pages and the existing codecs. Skips later pages/row groups once the limit is reached; this is not whole-file validation. Output is bounded by `MAX_LIST_LEN` rows and `MAX_PAGE_BYTES` text bytes. Metadata must be parsed from the same file.
 - `parquet_bd.read_int64_column_slice(file, meta, col_idx, limit)` — owned `Vec<Option<i64>>` for a flat `INT64` column, with nulls preserved. Same plain/dictionary, page, codec and limit rules as `read_utf8_column_slice`; output is bounded by `MAX_LIST_LEN` rows.
 - `parquet_bd.read_float_list_column_slice(file, meta, col_idx, limit)` — owned `Vec<Option<Vec<Option<f32>>>>` for a top-level three-level `LIST` of `FLOAT`. Preserves null lists, empty lists, null elements and floating-point bit patterns. Supports required/optional lists and elements, plain/dictionary values, V1/V2 RLE levels and the existing codecs. Limits count rows (0 reads all); V1 rows spanning pages are completed before returning, so a limit can require reading the next page. Output is bounded by `MAX_LIST_LEN` rows and total elements. Metadata must be parsed from the same file.
+- `parquet_bd.read_double_list_column_slice(file, meta, col_idx, limit)` — owned `Vec<Option<Vec<Option<f64>>>>` for a top-level three-level `LIST` of `DOUBLE`, with the same list/element null, encoding, page and limit rules as the FLOAT reader, including non-finite and signed-zero bit patterns.
 - `parquet_bd.row_group_can_match(meta, rg_idx, preds)` / `parquet_bd.stats_can_match(st, num_rows, leaf, pred)` — conservative row-group pruning checks.
 
 Metadata resolves nested schema trees into leaves with dotted names, paths,
@@ -75,12 +76,12 @@ Integer predicate literals are signed 64-bit values. For non-null unsigned value
 | Area | Supported | Missing |
 |---|---|---|
 | Direction | Read-only (`[u8]` slices) | Writer; streaming or positioned file I/O |
-| Pages | Parquet V1 (`DataPage`) and V2 (`DataPageV2`), flat columns and top-level three-level FLOAT LISTs | Other nested materialization, external `file_path` chunks |
+| Pages | Parquet V1 (`DataPage`) and V2 (`DataPageV2`), flat columns and top-level three-level FLOAT/DOUBLE LISTs | Other nested materialization, external `file_path` chunks |
 | Metadata | Thrift TCompactProtocol footer and page headers, `FileMetaData.column_orders` | Bloom filters, Parquet `ColumnIndex` / `OffsetIndex` |
-| Repetition | `REQUIRED` and `OPTIONAL` (flat null bitmaps); RLE definition/repetition levels for three-level FLOAT LISTs | Other repeated/nested materialization, legacy BIT_PACKED LIST levels |
-| Physical types | `INT32`, `INT64`, `DOUBLE`, `BYTE_ARRAY` (sums over `INT32`/`INT64` into `I128`), `FLOAT` LIST elements | `BOOLEAN`, `INT96`, `FIXED_LEN_BYTE_ARRAY`, `DECIMAL` decoding; flat FLOAT aggregates |
+| Repetition | `REQUIRED` and `OPTIONAL` (flat null bitmaps); RLE definition/repetition levels for three-level FLOAT/DOUBLE LISTs | Other repeated/nested materialization, legacy BIT_PACKED LIST levels |
+| Physical types | `INT32`, `INT64`, `DOUBLE`, `BYTE_ARRAY` (sums over `INT32`/`INT64` into `I128`), `FLOAT`/`DOUBLE` LIST elements | `BOOLEAN`, `INT96`, `FIXED_LEN_BYTE_ARRAY`, `DECIMAL` decoding; flat FLOAT aggregates |
 | Encodings | `PLAIN`, `PLAIN_DICTIONARY`, `RLE_DICTIONARY`, `RLE` and legacy `BIT_PACKED` def levels, `DELTA_BINARY_PACKED` (`INT32`/`INT64`) | `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` |
 | Compression | `UNCOMPRESSED`, `SNAPPY`, `ZSTD` (`std.compress.zstd`), `GZIP` (`std.compress.gzip`) | `LZ4`, `LZ4_RAW`, `BROTLI`, `LZO` |
 | Statistics pruning | Row-group min/max pruning (requires `TYPE_DEFINED_ORDER` and modern `min_value`/`max_value`; signed integers, finite `DOUBLE` excluding `!=`, and lexicographic `BYTE_ARRAY`; skips unsigned integers and `DECIMAL`/`INTERVAL`/`UUID`; NaN-safe; prunes empty/all-null row groups) plus exported `stats_can_match` helper | Automatic per-page statistics pruning, unsigned min/max pruning |
 | Integrity & security | Bounded Thrift nesting, footer/page/list/row-group size limits, expansion-ratio guard, duplicate-dictionary and signed-zero handling | Page CRC verification, modular encryption |
-| Query API | Nested metadata inspection; flat exact `sum`, exact `stats`, predicate `filter_sum`; nullable UTF-8 and FLOAT LIST materialization | Other column types and general row materialization |
+| Query API | Nested metadata inspection; flat exact `sum`, exact `stats`, predicate `filter_sum`; nullable UTF-8 and FLOAT/DOUBLE LIST materialization | Other column types and general row materialization |
