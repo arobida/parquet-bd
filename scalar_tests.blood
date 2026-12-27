@@ -1,0 +1,121 @@
+namespace parquet_bd
+
+fn int32_file(body: [u8], rows: i64, encoding: i32, dictionary: [u8], dictionary_rows: i32) -> std.bytes.Bytes {
+    build_minimal_parquet("x", 1, 0, 0, encoding, rows, body, body.len().to_i32(), false, 0, 0, false,
+        dictionary, dictionary_rows, dictionary.len().to_i32(), false, 0, 0)
+}
+
+fn i32s(values: [i32]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    for v in values { body.push_u32_le(v.to_u32()) }
+    body
+}
+
+fn double_file(body: [u8], rows: i64, encoding: i32, dictionary: [u8], dictionary_rows: i32) -> std.bytes.Bytes {
+    build_minimal_parquet("x", 5, 0, 0, encoding, rows, body, body.len().to_i32(), false, 0, 0, false,
+        dictionary, dictionary_rows, dictionary.len().to_i32(), false, 0, 0)
+}
+
+fn f64s(values: [f64]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    for v in values { body.push_u64_le(std.f64.to_bits(v)) }
+    body
+}
+
+fn bool_file(body: [u8], rows: i64) -> std.bytes.Bytes {
+    build_minimal_parquet("x", 0, 0, 0, 0, rows, body, body.len().to_i32(), false, 0, 0, false,
+        [], 0, 0, false, 0, 0)
+}
+
+fn pack_bools(values: [bool]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    for i in 0..(values.len() + 7) / 8 {
+        let byte: u8 = 0
+        for b in 0..8 {
+            if i * 8 + b < values.len() && values[i * 8 + b] { byte |= 1 << b.to_u8() }
+        }
+        body.push_byte(byte)
+    }
+    body
+}
+
+test "INT32 materialization preserves values and applies row limits" {
+    let values: [i32] = [0, -1, 2147483647, -2147483648]
+    let file = int32_file(i32s(values).view_of(), 4, 0, [], 0)
+    let meta = read_metadata_slice(file)?
+    let expected: Vec<Option<i32>> = [.Some(0), .Some(-1), .Some(2147483647), .Some(-2147483648)]
+    assert read_int32_column_slice(file, meta, 0, 0)? == expected
+    assert read_int32_column_slice(file, meta, 0, 2)? == expected.slice(0, 2)
+}
+
+test "INT32 dictionary materialization and type rejection" {
+    let dictionary = i32s([42])
+    let file = int32_file([0, 6, 0], 3, 8, dictionary.view_of(), 1)
+    let expected: Vec<Option<i32>> = [.Some(42), .Some(42), .Some(42)]
+    assert read_int32_column_slice(file, read_metadata_slice(file)?, 0, 0)? == expected
+    let text = build_minimal_parquet("x", 6, 0, 0, 0, 1, [0, 0, 0, 0], 4, false, 0, 0, false, [], 0, 0, false, 0, 0)
+    let result: Option<Vec<Option<i32>>> = try read_int32_column_slice(text, read_metadata_slice(text)?, 0, 0)
+    assert result is .None
+}
+
+test "DOUBLE materialization preserves bit patterns and applies row limits" {
+    let values: [f64] = [1.5, -0.0, std.f64.from_bits(0x7ff0000000000000), std.f64.from_bits(0x7ff8000000000001)]
+    let file = double_file(f64s(values).view_of(), 4, 0, [], 0)
+    let meta = read_metadata_slice(file)?
+    let result = read_double_column_slice(file, meta, 0, 0)?
+    for i in 0..values.len() {
+        let .Some(v) = result[i] else { assert false; return }
+        assert std.f64.to_bits(v) == std.f64.to_bits(values[i])
+    }
+    assert read_double_column_slice(file, meta, 0, 2)?.len() == 2
+}
+
+test "DOUBLE dictionary materialization and type rejection" {
+    let dictionary = f64s([2.5])
+    let file = double_file([0, 6, 0], 3, 8, dictionary.view_of(), 1)
+    let expected: Vec<Option<f64>> = [.Some(2.5), .Some(2.5), .Some(2.5)]
+    assert read_double_column_slice(file, read_metadata_slice(file)?, 0, 0)? == expected
+    let text = build_minimal_parquet("x", 6, 0, 0, 0, 1, [0, 0, 0, 0], 4, false, 0, 0, false, [], 0, 0, false, 0, 0)
+    let result: Option<Vec<Option<f64>>> = try read_double_column_slice(text, read_metadata_slice(text)?, 0, 0)
+    assert result is .None
+}
+
+test "BOOLEAN materialization decodes bit-packed values across bytes" {
+    let values: [bool] = [true, false, true, false, true, true, false, true, true, false]
+    let file = bool_file(pack_bools(values).view_of(), values.len().to_i64())
+    let meta = read_metadata_slice(file)?
+    let result = read_bool_column_slice(file, meta, 0, 0)?
+    let expected: Vec<Option<bool>> = []
+    for v in values { expected.push(.Some(v)) }
+    assert result == expected
+    assert read_bool_column_slice(file, meta, 0, 4)?.len() == 4
+}
+
+test "BOOLEAN rejects dictionary and wrong types" {
+    // A dictionary page must be rejected: booleans are always bit-packed plain.
+    let file = build_minimal_parquet("x", 0, 0, 0, 0, 1, [0], 1, false, 0, 0, false, [1], 1, 1, false, 0, 0)
+    let result: Option<Vec<Option<bool>>> = try read_bool_column_slice(file, read_metadata_slice(file)?, 0, 0)
+    assert result is .None
+    let text = build_minimal_parquet("x", 6, 0, 0, 0, 1, [0, 0, 0, 0], 4, false, 0, 0, false, [], 0, 0, false, 0, 0)
+    let result: Option<Vec<Option<bool>>> = try read_bool_column_slice(text, read_metadata_slice(text)?, 0, 0)
+    assert result is .None
+    let truncated = bool_file([], 1)
+    let result: Option<Vec<Option<bool>>> = try read_bool_column_slice(truncated, read_metadata_slice(truncated)?, 0, 0)
+    assert result is .None
+}
+
+test "INT32 DOUBLE and BOOLEAN materialization matches nullable PyArrow output" {
+    // PyArrow 22.0.0: score (double), count (int32), active (bool), all nullable, dictionary + Snappy V2.
+    let file = std.enc.base64_decode_vec("UEFSMRUEFUAVPEwVCBUAEgAAIAAABQEE+D8FB0gAAIAAAAAAAAAKQAAAAAAAAARAFQYVDBUMXBUMFQQVDBUQFQQVABIcGAgAAAAAAAAKQBgIAAAAAAAAAIAWBCgIAAAAAAAACkAYCAAAAAAAAACAEREAAAADLQID5AAVBBUgFSRMFQgVABIAABA8CgAAAP3///8AAAAABwAAABUGFQwVDFwVDBUEFQwVEBUEFQASHBgECgAAABgE/f///xYEKAQKAAAAGAT9////EREAAAADHQID5AAVBhUQFRBcFQwVBBUMFQYVBBUAEhwYAQEYAQAWBCgBARgBABERAAAAAy0CAAAAAwUVBBlMNQAYBnNjaGVtYRUGABUKJQIYBXNjb3JlABUCJQIYBWNvdW50ABUAJQIYBmFjdGl2ZQAWDBkcGTwmABwVChk1AAYQGRgFc2NvcmUVAhYMFvABFuwBJmAmCBwYCAAAAAAAAApAGAgAAAAAAAAAgBYEKAgAAAAAAAAKQBgIAAAAAAAAAIAREQAZLBUEFQAVAgAVABUQFQIAPCkGGSYECAAAACYAHBUCGTUABhAZGAVjb3VudBUCFgwWsAEWtAEmtAIm9AEcGAQKAAAAGAT9////FgQoBAoAAAAYBP3///8REQAZLBUEFQAVAgAVABUQFQIAPCkGGSYECAAAACYAHBUAGRUGGRgGYWN0aXZlFQIWDBZgFmAmqAM8GAEBGAEAFgQoAQEYAQAREQAZHBUAFQYVAgA8KQYZJgQIAAAAFoAEFgwmCBaABAAZHBgMQVJST1c6c2NoZW1hGLgCLy8vLy8rQUFBQUFRQUFBQUFBQUtBQXdBQmdBRkFBZ0FDZ0FBQUFBQkJBQU1BQUFBQ0FBSUFBQUFCQUFJQUFBQUJBQUFBQU1BQUFDQUFBQUFOQUFBQUFRQUFBQ2MvLy8vQUFBQkJoQUFBQUFjQUFBQUJBQUFBQUFBQUFBR0FBQUFZV04wYVhabEFBQUVBQVFBQkFBQUFNai8vLzhBQUFFQ0VBQUFBQ0FBQUFBRUFBQUFBQUFBQUFVQUFBQmpiM1Z1ZEFBQUFBZ0FEQUFJQUFjQUNBQUFBQUFBQUFFZ0FBQUFFQUFVQUFnQUJnQUhBQXdBQUFBUUFCQUFBQUFBQUFFREVBQUFBQndBQUFBRUFBQUFBQUFBQUFVQUFBQnpZMjl5WlFBR0FBZ0FCZ0FHQUFBQUFBQUNBQT09ABggcGFycXVldC1jcHAtYXJyb3cgdmVyc2lvbiAyMi4wLjAZPBwAABwAABwAAADEAgAAUEFSMQ==", .Standard)?
+    let meta = read_metadata_slice(file)?
+    let score_col = find_column(meta, "score")?
+    let count_col = find_column(meta, "count")?
+    let active_col = find_column(meta, "active")?
+    let scores: Vec<Option<f64>> = [.Some(1.5), .None, .Some(-0.0), .Some(3.25), .None, .Some(2.5)]
+    let counts: Vec<Option<i32>> = [.Some(10), .None, .Some(-3), .Some(0), .Some(7), .None]
+    let actives: Vec<Option<bool>> = [.Some(true), .None, .Some(false), .Some(true), .None, .Some(false)]
+    assert read_double_column_slice(file, meta, score_col, 0)? == scores
+    assert read_int32_column_slice(file, meta, count_col, 0)? == counts
+    assert read_bool_column_slice(file, meta, active_col, 0)? == actives
+    assert read_double_column_slice(file, meta, score_col, 3)? == scores.slice(0, 3)
+}

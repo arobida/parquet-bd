@@ -1,0 +1,69 @@
+namespace parquet_bd
+
+/// Materialize one flat BOOLEAN column, preserving nulls.
+/// `limit` counts rows (0 reads all); later pages and row groups are not decoded.
+/// Values are bit-packed LSB-first, one bit per non-null row; dictionary encoding is rejected.
+/// Metadata must come from read_metadata_slice for the same file.
+pub fn read_bool_column_slice(file: [u8], meta: FileMetaData, col_idx: u64, limit: u64) -> Vec<Option<bool>> fails { Error } {
+    check_flat_column(meta, col_idx)?
+    let leaf = meta.leaves[col_idx]
+    if leaf.phys_type != .Boolean {
+        fail .UnsupportedType { code: physical_type_code(leaf.phys_type) }
+    }
+    let out: Vec<Option<bool>> = []
+    let sc = QueryScratch.new()
+    for rg in 0..meta.row_groups.len() {
+        if limit != 0 && out.len() == limit { break }
+        let (codec, rows, start, len) = resolve_chunk_loc(meta, rg, col_idx, file.len())?
+        let take = if limit == 0 { rows } else { std.num.min(rows, limit - out.len()) }
+        if take > MAX_LIST_LEN - out.len() { fail .SizeLimit }
+        read_bool_chunk(file[start..start + len], codec, leaf.repetition == .Optional, rows, take, mut sc, mut out)?
+    }
+    out
+}
+
+priv fn read_bool_chunk(
+    chunk: [u8], codec: CompressionCodec, optional: bool, rows: u64, take: u64,
+    mut sc: QueryScratch, mut out: Vec<Option<bool>>,
+) fails { Error } {
+    let pos: u64 = 0
+    let seen: u64 = 0
+    while seen < take {
+        let (hdr, body_off) = parse_page_header(chunk, pos)?
+        let body = chunk[body_off..body_off + hdr.compressed_page_size.to_u64()]
+        pos = body_off + body.len()
+        if hdr.page_type == .IndexPage { continue }
+        if hdr.page_type == .DictionaryPage { fail .InvalidDictionary }
+        let count = data_page_num_values(hdr)?
+        if count > rows - seen { fail .InvalidPage }
+        let page = prepare_data_page(hdr, body, codec, optional, mut sc)?
+        let raw = if page.in_page_buf { sc.page_buf.view_of() } else { body }
+        let payload = raw[page.val_start..page.val_start + page.val_len]
+        let rle = page.encoding == .Rle
+        if !rle && page.encoding != .Plain { fail .UnsupportedEncoding { code: encoding_code(page.encoding) } }
+        if rle {
+            // The deprecated RLE encoding prefixes the hybrid bit-packed data with a 4-byte
+            // little-endian length (unlike RLE_DICTIONARY's 1-byte bit-width prefix).
+            if payload.len() < 4 { fail .InvalidPage }
+            let rle_len = std.bytes.load_u32_le(payload, 0).to_u64()
+            if rle_len + 4 != payload.len() { fail .InvalidPage }
+            let used = decode_rle_u32(payload[4..], 1, page.non_null, mut sc.codes)?
+            if used != rle_len { fail .InvalidPage }
+        } else if payload.len() != (page.non_null + 7) / 8 {
+            fail .InvalidPage
+        }
+        let code: u64 = 0
+        for row in 0..page.num_values {
+            if !page.all_valid && !bitset_test(sc.def_bits, row) {
+                if row < take - seen { out.push(.None) }
+                continue
+            }
+            if code >= page.non_null { fail .InvalidPage }
+            let value = if rle { sc.codes[code] == 1 } else { (payload[code / 8] >> (code % 8).to_u8()) & 1 == 1 }
+            code += 1
+            if row < take - seen { out.push(.Some(value)) }
+        }
+        if code != page.non_null { fail .InvalidPage }
+        seen += page.num_values
+    }
+}
