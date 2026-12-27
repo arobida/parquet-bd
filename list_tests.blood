@@ -1,0 +1,280 @@
+namespace parquet_bd
+
+// PyArrow 22.0.0: tokenlearn-vocab/fixtures/parquet/lists-{plain-v1,dictionary-v2}.parquet.
+priv const LIST_FILES: [str; 2] = [
+    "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QUFBY0FBQUFCQUFBQUFBQUFBQUVBQUFBYVhSbGJRQUFCZ0FJQUFZQUJnQUFBQUFBQVFESS8vLy9BQUFCQWhBQUFBQWdBQUFBQkFBQUFBQUFBQUFIQUFBQWFXZHViM0psWkFBSUFBd0FDQUFIQUFnQUFBQUFBQUFCUUFBQUFCQUFGQUFJQUFZQUJ3QU1BQUFBRUFBUUFBQUFBQUFCQlJBQUFBQWNBQUFBQkFBQUFBQUFBQUFFQUFBQWRHVjRkQUFBQUFBRUFBUUFCQUFBQUE9PQAYIHBhcnF1ZXQtY3BwLWFycm93IHZlcnNpb24gMjIuMC4wGTwcAAAcAAAcAAAAawUAAFBBUjE=",
+    "UEFSMRUEFRoVLEwVBBUAEgAAKLUv/SANaQAABQAAAGFscGhhAAAAABUGFQoVClwVBBUAFQQVEBUEFQASHDYAKAVhbHBoYRgAEREAAAAEAQEDAhUEFSAVMkwVBBUAEgAAKLUv/SAQgQAAAAAAAAAAAAABAAAAAAAAABUGFQoVClwVBBUAFQQVEBUEFQASHBgIAQAAAAAAAAAYCAAAAAAAAAAAFgAoCAEAAAAAAAAAGAgAAAAAAAAAABERAAAABAEBAwIVBBUQFSJMFQQVABIAACi1L/0gCEEAAAAAgD8AAABAFQYVEBUQXBUGFQIVBBUQFQYVBBIcGAQAAABAGAQAAIA/FgIoBAAAAEAYBAAAgD8REQAAAAMCAx8AAQMCFQQVGhUsTBUCFQASAAAotS/9IA1pAAAJAAAAY2Fmw6kg54yrFQYVChUKXBUEFQIVBBUQFQQVABIcNgIoCWNhZsOpIOeMqxgJY2Fmw6kg54yrEREAAAADAgECABUEFSAVMkwVBBUAEgAAKLUv/SAQgQAAAgAAAAAAAAADAAAAAAAAABUGFQoVClwVBBUAFQQVEBUEFQASHBgIAwAAAAAAAAAYCAIAAAAAAAAAFgAoCAMAAAAAAAAAGAgCAAAAAAAAABERAAAABAEBAwIVBBUIFRpMFQIVABIAACi1L/0gBCEAAAAAQEAVBhUQFRBcFQYVBBUEFRAVBhUEEhwYBAAAQEAYBAAAQEAWBCgEAABAQBgEAABAQBERAAAAAwQDLAABAgAVBBUuFUBMFQQVABIAACi1L/0gF7kAAAoAAABsaW5lCmJyZWFrBQAAAGFscGhhFQYVChUKXBUEFQAVBBUQFQQVABIcNgAoCmxpbmUKYnJlYWsYBWFscGhhEREAAAAEAQEDAhUEFSAVMkwVBBUAEgAAKLUv/SAQgQAABAAAAAAAAAAFAAAAAAAAABUGFQoVClwVBBUAFQQVEBUEFQASHBgIBQAAAAAAAAAYCAQAAAAAAAAAFgAoCAUAAAAAAAAAGAgEAAAAAAAAABERAAAABAEBAwIVBBUgFTJMFQgVABIAACi1L/0gEIEAAAAAgEAAAKBAAADAQAAA4EAVBhUQFRBcFQgVABUEFRAVBBUEEhwYBAAA4EAYBAAAgEAWACgEAADgQBgEAACAQBERAAAAAwoIAwID5AAVBBlsNQAYBnNjaGVtYRUGABUMJQIYBHRleHQlAEwcAAAAFQQlAhgHaWdub3JlZAA1AhgJZW1iZWRkaW5nFQIVBkw8AAAANQQYBGxpc3QVAgAVCCUCGAdlbGVtZW50ABYMGTwZPCYAHBUMGTUABhAZGAR0ZXh0FQwWBBaKARacASZQJggcNgAoBWFscGhhGAAREQAZLBUEFQAVAgAVABUQFQIAPBYKGQYZJgAEAAAAJgAcFQQZNQAGEBkYB2lnbm9yZWQVDBYEFs4BFuABJvIBJqQBHBgIAQAAAAAAAAAYCAAAAAAAAAAAFgAoCAEAAAAAAAAAGAgAAAAAAAAAABERABksFQQVABUCABUAFRAVAgA8KQYZJgAEAAAAJgAcFQgZNQAGEBk4CWVtYmVkZGluZwRsaXN0B2VsZW1lbnQVDBYGFqQBFrYBJsIDJoQDHBgEAAAAQBgEAACAPxYCKAQAAABAGAQAAIA/EREAGSwVBBUAFQIAFQAVEBUCADwpJgQCGUYAAgAEAAAAFvwDFgQmCBayBAAZPCYAHBUMGTUABhAZGAR0ZXh0FQwWBBakARa2ASaCBSa6BBw2AigJY2Fmw6kg54yrGAljYWbDqSDnjKsREQAZLBUEFQAVAgAVABUQFQIAPBYSGQYZJgICAAAAJgAcFQQZNQAGEBkYB2lnbm9yZWQVDBYEFs4BFuABJr4GJvAFHBgIAwAAAAAAAAAYCAIAAAAAAAAAFgAoCAMAAAAAAAAAGAgCAAAAAAAAABERABksFQQVABUCABUAFRAVAgA8KQYZJgAEAAAAJgAcFQgZNQAGEBk4CWVtYmVkZGluZwRsaXN0B2VsZW1lbnQVDBYGFpwBFq4BJoYIJtAHHBgEAABAQBgEAABAQBYEKAQAAEBAGAQAAEBAEREAGSwVBBUAFQIAFQAVEBUCADwpJgQCGUYCAAICAAAAFo4EFgQmugQWxAQAGTwmABwVDBk1AAYQGRgEdGV4dBUMFgQWsgEWxAEm2gkm/ggcNgAoCmxpbmUKYnJlYWsYBWFscGhhEREAGSwVBBUAFQIAFQAVEBUCADwWHhkGGSYABAAAACYAHBUEGTUABhAZGAdpZ25vcmVkFQwWBBbOARbgASaQCybCChwYCAUAAAAAAAAAGAgEAAAAAAAAABYAKAgFAAAAAAAAABgIBAAAAAAAAAAREQAZLBUEFQAVAgAVABUQFQIAPCkGGSYABAAAACYAHBUIGTUABhAZOAllbWJlZGRpbmcEbGlzdAdlbGVtZW50FQwWCBa0ARbGASbwDCaiDBwYBAAA4EAYBAAAgEAWACgEAADgQBgEAACAQBERABksFQQVABUCABUAFRAVAgA8KSYEBBlGAAAACAAAABa0BBYEJv4IFuoEABkcGAxBUlJPVzpzY2hlbWEY+AIvLy8vL3hBQkFBQVFBQUFBQUFBS0FBd0FCZ0FGQUFnQUNnQUFBQUFCQkFBTUFBQUFDQUFJQUFBQUJBQUlBQUFBQkFBQUFBTUFBQUMwQUFBQWFBQUFBQVFBQUFCby8vLy9BQUFCREJRQUFBQWdBQUFBQkFBQUFBRUFBQUFZQUFBQUNRQUFBR1Z0WW1Wa1pHbHVad0FBQUdELy8vK1kvLy8vQUFBQkF4QUFBQUFjQUFBQUJBQUFBQUFBQUFBRUFBQUFhWFJsYlFBQUJnQUlBQVlBQmdBQUFBQUFBUURJLy8vL0FBQUJBaEFBQUFBZ0FBQUFCQUFBQUFBQUFBQUhBQUFBYVdkdWIzSmxaQUFJQUF3QUNBQUhBQWdBQUFBQUFBQUJRQUFBQUJBQUZBQUlBQVlBQndBTUFBQUFFQUFRQUFBQUFBQUJCUkFBQUFBY0FBQUFCQUFBQUFBQUFBQUVBQUFBZEdWNGRBQUFBQUFFQUFRQUJBQUFBQT09ABggcGFycXVldC1jcHAtYXJyb3cgdmVyc2lvbiAyMi4wLjAZPBwAABwAABwAAADQBQAAUEFSMQ==",
+]
+
+test "FLOAT LIST materialization matches PyArrow nulls empty lists and row limits" {
+    let expected: Vec<Option<Vec<Option<f32>>>> = [
+        .Some([.Some(1.0), .Some(2.0)]), .Some([]), .None,
+        .Some([.Some(3.0), .None]), .Some([.Some(4.0), .Some(5.0)]), .Some([.Some(6.0), .Some(7.0)]),
+    ]
+    let texts: Vec<Option<str>> = [.Some("alpha"), .Some(""), .None, .Some("café 猫"), .Some("line\nbreak"), .Some("alpha")]
+    for encoded in LIST_FILES {
+        let file = std.enc.base64_decode_vec(encoded, .Standard)?
+        let meta = read_metadata_slice(file)?
+        let col = find_column(meta, "embedding")?
+        assert col == 2
+        assert find_column(meta, "embedding.list.element")? == col
+        assert meta.leaves[col].max_definition == 3
+        assert meta.leaves[col].max_repetition == 1
+        let limits: [u64; 5] = [0, 1, 3, 6, 10]
+        for limit in limits {
+            let count = if limit == 0 { expected.len() } else { std.num.min(limit, expected.len()) }
+            assert read_float_list_column_slice(file, meta, col, limit)? == expected.slice(0, count)
+            assert read_utf8_column_slice(file, meta, 0, limit)? == texts.slice(0, count)
+        }
+    }
+}
+
+test "flat queries reject repeated leaves even when no row groups exist" {
+    let file = std.enc.base64_decode_vec(LIST_FILES[0], .Standard)?
+    let meta = read_metadata_slice(file)?
+    meta.row_groups.clear()
+    let col = find_column(meta, "embedding")?
+    let sum: Option<SumResult> = try sum_column_slice(file, meta, col)
+    assert sum is .None
+    let stats: Option<ColStatsResult> = try stats_column_slice(file, meta, col)
+    assert stats is .None
+    let text: Option<Vec<Option<str>>> = try read_utf8_column_slice(file, meta, col, 0)
+    assert text is .None
+    let filtered: Option<FilterSumResult> = try filter_sum_slice(file, meta, [], [col])
+    assert filtered is .None
+    let unsupported: Option<ListShape> = try float_list_shape(meta, 0)
+    assert unsupported is .None
+}
+
+priv fn list_levels(repetitions: Vec<u32>, definitions: Vec<u32>) -> std.bytes.Bytes {
+    assert repetitions.len() == definitions.len()
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le((repetitions.len() * 2).to_u32())
+    for r in repetitions { body.push_byte(2); body.push_byte(r.to_u8()) }
+    body.push_u32_le((definitions.len() * 2).to_u32())
+    for d in definitions { body.push_byte(2); body.push_byte(d.to_u8()) }
+    body
+}
+
+priv fn list_test_page(repetitions: Vec<u32>, definitions: Vec<u32>, bits: Vec<u32>) -> std.bytes.Bytes fails { Error } {
+    let body = list_levels(repetitions, definitions)
+    for value in bits { body.push_u32_le(value) }
+    let file = build_minimal_parquet("element", 4, 1, 0, 0, repetitions.len().to_i64(), body, body.len().to_i32(),
+        false, 0, 0, false, [], 0, 0, false, 0, 0)
+    let meta = read_metadata_slice(file)?
+    let (_, _, start, len) = resolve_chunk_loc(meta, 0, 0, file.len())?
+    let chunk = std.bytes.Bytes.new()
+    chunk.push_bytes(file.view_of()[start..start + len])
+    chunk
+}
+
+priv fn list_test_read(chunk: [u8], rows: u64, values: u64, take: u64, shape: ListShape) -> Vec<Option<Vec<Option<f32>>>> fails { Error } {
+    let scratch = ListScratch { query: QueryScratch.new(), definitions: [], repetitions: [] }
+    let out: Vec<Option<Vec<Option<f32>>>> = []
+    let elements: u64 = 0
+    read_float_list_chunk(chunk, .Uncompressed, rows, values, take, shape, mut scratch, mut out, mut elements)?
+    out
+}
+
+test "FLOAT LIST row limits finish rows continued across V1 pages" {
+    let shape = ListShape { present: 1, element: 2, defined: 3 }
+    let chunk = list_test_page([0, 1], [3, 3], [0x3f800000, 0x40000000])?
+    chunk.push_bytes(list_test_page([1, 0, 0], [3, 1, 3], [0x40400000, 0x40800000])?)
+    let expected: Vec<Option<Vec<Option<f32>>>> = [.Some([.Some(1.0), .Some(2.0), .Some(3.0)]), .Some([]), .Some([.Some(4.0)])]
+    assert list_test_read(chunk, 3, 5, 3, shape)? == expected
+    assert list_test_read(chunk, 3, 5, 1, shape)? == expected.slice(0, 1)
+    assert list_test_read(chunk, 3, 5, 2, shape)? == expected.slice(0, 2)
+}
+
+test "FLOAT LIST decoding handles required lists and required or nullable elements" {
+    let required = ListShape { present: 0, element: 1, defined: 1 }
+    let chunk = list_test_page([0, 1, 0, 0], [1, 1, 0, 1], [0x3f800000, 0x40000000, 0x40400000])?
+    let expected: Vec<Option<Vec<Option<f32>>>> = [.Some([.Some(1.0), .Some(2.0)]), .Some([]), .Some([.Some(3.0)])]
+    assert list_test_read(chunk, 3, 4, 3, required)? == expected
+    let nullable_items = ListShape { present: 0, element: 1, defined: 2 }
+    let chunk = list_test_page([0, 1, 0, 0], [2, 1, 0, 2], [0x3f800000, 0x40400000])?
+    let expected: Vec<Option<Vec<Option<f32>>>> = [.Some([.Some(1.0), .None]), .Some([]), .Some([.Some(3.0)])]
+    assert list_test_read(chunk, 3, 4, 3, nullable_items)? == expected
+    let nullable_lists = ListShape { present: 1, element: 2, defined: 2 }
+    let chunk = list_test_page([0, 1, 0, 0, 0], [2, 2, 1, 0, 2], [0x3f800000, 0x40000000, 0x40400000])?
+    let expected: Vec<Option<Vec<Option<f32>>>> = [.Some([.Some(1.0), .Some(2.0)]), .Some([]), .None, .Some([.Some(3.0)])]
+    assert list_test_read(chunk, 4, 5, 4, nullable_lists)? == expected
+}
+
+test "FLOAT LIST rejects invalid levels impossible continuations and truncated pages" {
+    let shape = ListShape { present: 1, element: 2, defined: 3 }
+    let chunk = list_test_page([1], [3], [0x3f800000])?
+    let result: Option<Vec<Option<Vec<Option<f32>>>>> = try list_test_read(chunk, 1, 1, 1, shape)
+    assert result is .None
+    let invalid_defs: [u32; 3] = [0, 1, 4]
+    for first in invalid_defs {
+        let chunk = list_test_page([0, 1], [first, 3], [0x3f800000])?
+        let result: Option<Vec<Option<Vec<Option<f32>>>>> = try list_test_read(chunk, 1, 2, 1, shape)
+        assert result is .None
+    }
+    let chunk = list_test_page([0, 1], [3, 0], [0x3f800000])?
+    let result: Option<Vec<Option<Vec<Option<f32>>>>> = try list_test_read(chunk, 1, 2, 1, shape)
+    assert result is .None
+    let chunk = list_test_page([2], [3], [0x3f800000])?
+    let result: Option<Vec<Option<Vec<Option<f32>>>>> = try list_test_read(chunk, 1, 1, 1, shape)
+    assert result is .None
+    let chunk = list_test_page([0, 1], [3, 3], [0x3f800000, 0x40000000])?
+    for prefix in 0..chunk.len() {
+        let result: Option<Vec<Option<Vec<Option<f32>>>>> = try list_test_read(chunk.view_of()[0..prefix], 1, 2, 1, shape)
+        assert result is .None
+    }
+    let result: Option<Vec<Option<Vec<Option<f32>>>>> = try list_test_read(chunk, 2, 2, 2, shape)
+    assert result is .None
+    let extra_row = list_test_page([0, 0], [3, 3], [0x3f800000, 0x40000000])?
+    let result: Option<Vec<Option<Vec<Option<f32>>>>> = try list_test_read(extra_row, 1, 2, 1, shape)
+    assert result is .None
+}
+
+test "FLOAT LIST preserves non-finite values and signed zero and bounds output" {
+    let shape = ListShape { present: 0, element: 1, defined: 1 }
+    let bits: Vec<u32> = [0x80000000, 0x7f800000, 0xff800000, 0x7fc00001]
+    let chunk = list_test_page([0, 1, 1, 1], [1, 1, 1, 1], bits)?
+    let result = list_test_read(chunk, 1, 4, 1, shape)?
+    let .Some(values) = result[0] else { assert false; return }
+    for i in 0..bits.len() {
+        let .Some(value) = values[i] else { assert false; return }
+        assert std.f32.to_bits(value) == bits[i]
+    }
+    let scratch = ListScratch { query: QueryScratch.new(), definitions: [], repetitions: [] }
+    let out: Vec<Option<Vec<Option<f32>>>> = []
+    let elements = MAX_LIST_LEN
+    let limited: Option<()> = try read_float_list_chunk(chunk, .Uncompressed, 1, 4, 1, shape, mut scratch, mut out, mut elements)
+    assert limited is .None
+    assert out.is_empty()
+}
+
+priv fn schema_node(name: str, physical: Option<PhysicalType>, repetition: Option<RepetitionType>, children: Option<i32>) -> SchemaElement {
+    SchemaElement {
+        phys_type: physical, type_length: .None, repetition, name: name.clone(),
+        num_children: children, converted_type: .None, scale: .None, precision: .None, field_id: .None,
+        is_unsigned: false, is_non_lex_bytes: false, is_list: false,
+    }
+}
+
+test "nested schema traversal validates tree shape depth and ambiguous group names" {
+    let schema: Vec<SchemaElement> = [
+        schema_node("root", .None, .None, .Some(1)),
+        schema_node("record", .None, .Some(.Optional), .Some(2)),
+        schema_node("a", .Some(.Int32), .Some(.Required), .None),
+        schema_node("b", .Some(.ByteArray), .Some(.Optional), .None),
+    ]
+    let leaves = build_leaves(schema, [true, true])?
+    assert leaves.len() == 2
+    assert leaves[0].name == "record.a"
+    assert leaves[0].max_definition == 1
+    assert leaves[1].max_definition == 2
+    assert leaves[1].has_type_defined_order
+    let file = std.enc.base64_decode_vec(LIST_FILES[0], .Standard)?
+    let meta = read_metadata_slice(file)?
+    meta.leaves = leaves.clone()
+    assert find_column(meta, "record.b")? == 1
+    let ambiguous: Option<u64> = try find_column(meta, "record")
+    assert ambiguous is .None
+    schema.push(schema_node("orphan", .Some(.Int32), .Some(.Required), .None))
+    let malformed: Option<Vec<LeafColumn>> = try build_leaves(schema, [])
+    assert malformed is .None
+    schema[0].num_children = .Some(100)
+    let malformed: Option<Vec<LeafColumn>> = try build_leaves(schema, [])
+    assert malformed is .None
+    let deep: Vec<SchemaElement> = [schema_node("root", .None, .None, .Some(1))]
+    for _ in 0..MAX_THRIFT_DEPTH { deep.push(schema_node("nested", .None, .Some(.Optional), .Some(1))) }
+    deep.push(schema_node("leaf", .Some(.Float), .Some(.Optional), .None))
+    let malformed: Option<Vec<LeafColumn>> = try build_leaves(deep, [])
+    assert malformed is .None
+    let at: u64 = 1
+    let bounded: Vec<LeafColumn> = []
+    let path_bytes = MAX_FOOTER_BYTES
+    let exceeded: Option<()> = try build_schema_leaf(schema, mut at, [], 0, 0, mut bounded, mut path_bytes)
+    assert exceeded is .None
+    assert bounded.is_empty()
+}
+
+test "LIST shape requires standard nesting and logical LIST annotations are recognized" {
+    let logical: [u8; 3] = [0x3c, 0, 0]
+    let cursor = ThriftCursor.new(0, logical.len())
+    let (_, _, is_list) = decode_logical_type(logical, mut cursor, 0)?
+    assert is_list
+    let file = std.enc.base64_decode_vec(LIST_FILES[0], .Standard)?
+    let meta = read_metadata_slice(file)?
+    let col = find_column(meta, "embedding")?
+    let leaf = meta.leaves[col]
+    let list = leaf.schema_index - 2
+    meta.schema[list].is_list = false
+    let invalid: Option<ListShape> = try float_list_shape(meta, col)
+    assert invalid is .None
+    meta.schema[list].is_list = true
+    meta.schema[list].num_children = .Some(2)
+    let invalid: Option<ListShape> = try float_list_shape(meta, col)
+    assert invalid is .None
+    let st = Statistics.empty()
+    st.null_count = .Some(100)
+    assert stats_can_match(st, 6, leaf, Predicate { col_index: col, op: .Eq, value: .Float { v: 1.0 } })
+}
+
+test "FLOAT LIST V2 row and null counts must match decoded levels" {
+    let file = std.enc.base64_decode_vec(LIST_FILES[1], .Standard)?
+    let meta = read_metadata_slice(file)?
+    let col = find_column(meta, "embedding")?
+    let shape = float_list_shape(meta, col)?
+    let (codec, _, start, len) = resolve_chunk_loc(meta, 0, col, file.len())?
+    let chunk = file.view_of()[start..start + len]
+    let (dictionary, dict_start) = parse_page_header(chunk, 0)?
+    let (hdr, body_start) = parse_page_header(chunk, dict_start + dictionary.compressed_page_size.to_u64())?
+    let body = chunk[body_start..body_start + hdr.compressed_page_size.to_u64()]
+    let .Some(stored) = hdr.data_v2 else { assert false; return }
+    let h2 = stored
+    let scratch = ListScratch { query: QueryScratch.new(), definitions: [], repetitions: [] }
+    h2.num_rows += 1
+    hdr.data_v2 = .Some(h2)
+    let bad_rows: Option<ListPage> = try prepare_list_page(hdr, body, codec, shape, mut scratch)
+    assert bad_rows is .None
+    h2.num_rows -= 1
+    h2.num_nulls += 1
+    hdr.data_v2 = .Some(h2)
+    let bad_nulls: Option<ListPage> = try prepare_list_page(hdr, body, codec, shape, mut scratch)
+    assert bad_nulls is .None
+}
+
+test "FLOAT LIST rejects absent duplicate and out-of-range dictionaries" {
+    let shape = ListShape { present: 1, element: 2, defined: 3 }
+    let body = list_levels([0], [3])
+    body.push_bytes([1, 2, 1])
+    let dictionary = std.bytes.Bytes.new()
+    dictionary.push_u32_le(0x3f800000)
+    let counts: [i32; 2] = [0, 1]
+    for count in counts {
+        let file = build_minimal_parquet("element", 4, 1, 0, 8, 1, body, body.len().to_i32(),
+            false, 0, 0, false, dictionary, count, 4, false, 0, 0)
+        let meta = read_metadata_slice(file)?
+        let (_, _, start, len) = resolve_chunk_loc(meta, 0, 0, file.len())?
+        let chunk = file.view_of()[start..start + len]
+        let invalid: Option<Vec<Option<Vec<Option<f32>>>>> = try list_test_read(chunk, 1, 1, 1, shape)
+        assert invalid is .None
+        if count == 1 {
+            let (hdr, at) = parse_page_header(chunk, 0)?
+            let duplicated = std.bytes.Bytes.new()
+            duplicated.push_bytes(chunk[0..at + hdr.compressed_page_size.to_u64()])
+            duplicated.push_bytes(chunk)
+            let invalid: Option<Vec<Option<Vec<Option<f32>>>>> = try list_test_read(duplicated, 1, 1, 1, shape)
+            assert invalid is .None
+        }
+    }
+}
+
+test "FLOAT LIST row allocation limits fail before decoding an oversized group" {
+    let file = std.enc.base64_decode_vec(LIST_FILES[0], .Standard)?
+    let meta = read_metadata_slice(file)?
+    let col = find_column(meta, "embedding")?
+    meta.row_groups[0].num_rows = (MAX_LIST_LEN + 1).to_i64()
+    let .Some(stored) = meta.row_groups[0].columns[col].meta_data else { assert false; return }
+    let column = stored.clone()
+    column.num_values = meta.row_groups[0].num_rows
+    meta.row_groups[0].columns[col].meta_data = .Some(column)
+    let invalid: Option<Vec<Option<Vec<Option<f32>>>>> = try read_float_list_column_slice(file, meta, col, 0)
+    assert invalid is .None
+}

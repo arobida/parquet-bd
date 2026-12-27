@@ -1,0 +1,194 @@
+namespace parquet_bd
+
+@derive(Copy)
+priv struct ListShape {
+    priv present: u64,
+    priv element: u64,
+    priv defined: u64,
+}
+
+priv struct ListScratch {
+    priv query: QueryScratch,
+    priv definitions: Vec<u32>,
+    priv repetitions: Vec<u32>,
+}
+
+priv fn float_list_shape(meta: FileMetaData, col: u64) -> ListShape fails { Error } {
+    check_col_index(meta, col)?
+    let leaf = meta.leaves[col]
+    if leaf.phys_type != .Float { fail .UnsupportedType { code: physical_type_code(leaf.phys_type) } }
+    if leaf.path.len() != 3 || leaf.schema_index < 3 || leaf.schema_index >= meta.schema.len() || leaf.max_repetition != 1 {
+        fail .UnsupportedSchema { msg: "expected a top-level three-level LIST of FLOAT" }
+    }
+    let list = meta.schema[leaf.schema_index - 2]
+    let repeated = meta.schema[leaf.schema_index - 1]
+    if !list.is_list || list.num_children != .Some(1) || list.repetition == .Some(.Repeated) ||
+        repeated.num_children != .Some(1) || repeated.repetition != .Some(.Repeated) ||
+        leaf.repetition == .Repeated {
+        fail .UnsupportedSchema { msg: "expected a top-level three-level LIST of FLOAT" }
+    }
+    let present: u64 = if list.repetition == .Some(.Required) { 0 } else { 1 }
+    let defined = present + 1 + if leaf.repetition == .Required { 0 } else { 1 }
+    if leaf.max_definition != defined { fail .UnsupportedSchema { msg: "invalid LIST definition levels" } }
+    ListShape { present, element: present + 1, defined: leaf.max_definition }
+}
+
+/// Materialize a top-level three-level LIST of FLOAT, preserving null lists,
+/// empty lists and null elements. Plain/dictionary values and V1/V2 RLE levels.
+/// `limit` counts rows (0 reads all); a row may span V1 pages.
+/// Output is capped at MAX_LIST_LEN rows and MAX_LIST_LEN total elements.
+/// Metadata must come from read_metadata_slice for the same file.
+pub fn read_float_list_column_slice(file: [u8], meta: FileMetaData, col: u64, limit: u64) -> Vec<Option<Vec<Option<f32>>>> fails { Error } {
+    let shape = float_list_shape(meta, col)?
+    let out: Vec<Option<Vec<Option<f32>>>> = []
+    let elements: u64 = 0
+    let sc = ListScratch { query: QueryScratch.new(), definitions: [], repetitions: [] }
+    for rg in 0..meta.row_groups.len() {
+        if limit != 0 && out.len() == limit { break }
+        let (codec, values, start, len) = resolve_chunk_loc(meta, rg, col, file.len())?
+        let rows = meta.row_groups[rg].num_rows.to_u64()
+        let take = if limit == 0 { rows } else { std.num.min(rows, limit - out.len()) }
+        if take > MAX_LIST_LEN - out.len() { fail .SizeLimit }
+        read_float_list_chunk(file[start..start + len], codec, rows, values, take, shape, mut sc, mut out, mut elements)?
+    }
+    out
+}
+
+priv fn decode_list_levels(src: [u8], maximum: u64, count: u64, mut out: Vec<u32>) fails { Error } {
+    let width = 64 - maximum.leading_zeros()
+    let used = decode_rle_u32(src, width, count, mut out)?
+    if used != src.len() { fail .InvalidPage }
+    for level in out {
+        if level.to_u64() > maximum { fail .InvalidPage }
+    }
+}
+
+priv fn read_v1_levels(raw: [u8], mut at: u64, maximum: u64, count: u64, mut out: Vec<u32>) fails { Error } {
+    if raw.len() - at < 4 { fail .Truncated }
+    let len = std.bytes.load_u32_le(raw, at).to_u64()
+    at += 4
+    if len > raw.len() - at { fail .Truncated }
+    decode_list_levels(raw[at..at + len], maximum, count, mut out)?
+    at += len
+}
+
+@derive(Copy)
+priv struct ListPage {
+    priv payload: PagePayload,
+    priv encoding: Encoding,
+    priv count: u64,
+    priv non_null: u64,
+}
+
+priv fn prepare_list_page(hdr: PageHeader, body: [u8], codec: CompressionCodec, shape: ListShape, mut sc: ListScratch) -> ListPage fails { Error } {
+    let count = data_page_num_values(hdr)?
+    if count > MAX_PAGE_VALUES { fail .SizeLimit }
+    let payload = data_page_payload(hdr, body, codec, mut sc.query)?
+    let encoding: Encoding = .Plain
+    if hdr.page_type == .DataPage {
+        let .Some(h1) = hdr.data_v1 else { fail .InvalidPage }
+        if h1.rep_level_encoding != .Rle || h1.def_level_encoding != .Rle {
+            fail .UnsupportedSchema { msg: "LIST levels require RLE encoding" }
+        }
+        let raw = if payload.in_page_buf { sc.query.page_buf.view_of() } else { body }
+        let at: u64 = 0
+        read_v1_levels(raw, mut at, 1, count, mut sc.repetitions)?
+        read_v1_levels(raw, mut at, shape.defined, count, mut sc.definitions)?
+        payload.start = at
+        payload.len -= at
+        encoding = h1.encoding
+    } else {
+        let .Some(h2) = hdr.data_v2 else { fail .InvalidPage }
+        let rep = h2.rep_levels_byte_length.to_u64()
+        let def = h2.def_levels_byte_length.to_u64()
+        decode_list_levels(body[0..rep], 1, count, mut sc.repetitions)?
+        decode_list_levels(body[rep..rep + def], shape.defined, count, mut sc.definitions)?
+        encoding = h2.encoding
+    }
+    let non_null: u64 = 0
+    let starts: u64 = 0
+    for i in 0..count {
+        if sc.definitions[i].to_u64() == shape.defined { non_null += 1 }
+        if sc.repetitions[i] == 0 { starts += 1 }
+    }
+    if hdr.page_type == .DataPageV2 {
+        let .Some(h2) = hdr.data_v2 else { fail .InvalidPage }
+        if h2.num_nulls.to_u64() != count - non_null || h2.num_rows.to_u64() != starts { fail .InvalidPage }
+    }
+    ListPage { payload, encoding, count, non_null }
+}
+
+priv fn finish_list_row(mut current: Vec<Option<f32>>, null: bool, mut out: Vec<Option<Vec<Option<f32>>>>) {
+    if null { out.push(.None) }
+    else { out.push(.Some(std.mem.replace(mut current, []))) }
+}
+
+priv fn read_float_list_chunk(
+    chunk: [u8], codec: CompressionCodec, rows: u64, values: u64, take: u64, shape: ListShape,
+    mut sc: ListScratch, mut out: Vec<Option<Vec<Option<f32>>>>, mut elements: u64,
+) fails { Error } {
+    if values < rows || rows == 0 && values != 0 { fail .InvalidPage }
+    let pos: u64 = 0
+    let seen: u64 = 0
+    let started: u64 = 0
+    let previous: u64 = 0
+    let current: Vec<Option<f32>> = []
+    let null = false
+    let has_dictionary = false
+    let dictionary_len: u64 = 0
+    while seen < values {
+        let (hdr, body_at) = parse_page_header(chunk, pos)?
+        let body = chunk[body_at..body_at + hdr.compressed_page_size.to_u64()]
+        pos = body_at + body.len()
+        if hdr.page_type == .IndexPage { continue }
+        if hdr.page_type == .DictionaryPage {
+            if has_dictionary || seen != 0 { fail .InvalidDictionary }
+            dictionary_len = load_dictionary_page(hdr, body, codec, .Float, mut sc.query)?
+            has_dictionary = true
+            continue
+        }
+        let count = data_page_num_values(hdr)?
+        if count > values - seen { fail .InvalidPage }
+        let page = prepare_list_page(hdr, body, codec, shape, mut sc)?
+        let raw = if page.payload.in_page_buf { sc.query.page_buf.view_of() } else { body }
+        let payload = raw[page.payload.start..page.payload.start + page.payload.len]
+        let dictionary = page.encoding == .PlainDictionary || page.encoding == .RleDictionary
+        if dictionary {
+            if !has_dictionary && page.non_null != 0 { fail .InvalidDictionary }
+            decode_dict_codes(payload, page.non_null, mut sc.query.codes)?
+            for i in 0..page.non_null {
+                if sc.query.codes[i].to_u64() >= dictionary_len { fail .InvalidDictionary }
+            }
+        } else if page.encoding == .Plain {
+            if page.non_null > payload.len() / 4 { fail .Truncated }
+            if page.non_null * 4 != payload.len() { fail .InvalidPage }
+        } else { fail .UnsupportedEncoding { code: encoding_code(page.encoding) } }
+        let value_at: u64 = 0
+        for i in 0..page.count {
+            let def = sc.definitions[i].to_u64()
+            if sc.repetitions[i] == 0 {
+                if started != 0 { finish_list_row(mut current, null, mut out) }
+                if started >= rows { fail .InvalidPage }
+                if started == take { return }
+                started += 1
+                null = def < shape.present
+            } else if started == 0 || previous < shape.element || def < shape.element {
+                fail .InvalidPage
+            }
+            if def >= shape.element {
+                if elements == MAX_LIST_LEN { fail .SizeLimit }
+                elements += 1
+                if def == shape.defined {
+                    let value = if dictionary { sc.query.dict_f32[sc.query.codes[value_at].to_u64()] }
+                        else { std.f32.from_bits(std.bytes.load_u32_le(payload, value_at * 4)) }
+                    current.push(.Some(value))
+                    value_at += 1
+                } else { current.push(.None) }
+            }
+            previous = def
+        }
+        seen += page.count
+    }
+    if started != rows { fail .InvalidPage }
+    if started != 0 { finish_list_row(mut current, null, mut out) }
+}

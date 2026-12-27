@@ -1,0 +1,90 @@
+namespace parquet_bd
+
+/// Materialize one flat BYTE_ARRAY column as validated UTF-8, preserving nulls.
+/// `limit` counts rows (0 reads all); later pages and row groups are not decoded.
+/// Rejects output beyond MAX_LIST_LEN rows or MAX_PAGE_BYTES UTF-8 bytes.
+/// Metadata must come from read_metadata_slice for the same file.
+pub fn read_utf8_column_slice(file: [u8], meta: FileMetaData, col_idx: u64, limit: u64) -> Vec<Option<str>> fails { Error } {
+    check_flat_column(meta, col_idx)?
+    let leaf = meta.leaves[col_idx]
+    if leaf.phys_type != .ByteArray {
+        fail .UnsupportedType { code: physical_type_code(leaf.phys_type) }
+    }
+    let out: Vec<Option<str>> = []
+    let bytes: u64 = 0
+    let sc = QueryScratch.new()
+    for rg in 0..meta.row_groups.len() {
+        if limit != 0 && out.len() == limit { break }
+        let (codec, rows, start, len) = resolve_chunk_loc(meta, rg, col_idx, file.len())?
+        let take = if limit == 0 { rows } else { std.num.min(rows, limit - out.len()) }
+        if take > MAX_LIST_LEN - out.len() { fail .SizeLimit }
+        read_utf8_chunk(file[start..start + len], codec, leaf.repetition == .Optional, rows, take, mut sc, mut out, mut bytes)?
+    }
+    out
+}
+
+priv fn read_utf8_chunk(
+    chunk: [u8], codec: CompressionCodec, optional: bool, rows: u64, take: u64,
+    mut sc: QueryScratch, mut out: Vec<Option<str>>, mut bytes: u64,
+) fails { Error } {
+    let pos: u64 = 0
+    let seen: u64 = 0
+    let has_dict = false
+    let dict_len: u64 = 0
+    while seen < take {
+        let (hdr, body_off) = parse_page_header(chunk, pos)?
+        let body = chunk[body_off..body_off + hdr.compressed_page_size.to_u64()]
+        pos = body_off + body.len()
+        if hdr.page_type == .IndexPage { continue }
+        if hdr.page_type == .DictionaryPage {
+            if has_dict || seen != 0 { fail .InvalidDictionary }
+            dict_len = load_dictionary_page(hdr, body, codec, .ByteArray, mut sc)?
+            has_dict = true
+            continue
+        }
+        let count = data_page_num_values(hdr)?
+        if count > rows - seen { fail .InvalidPage }
+        let page = prepare_data_page(hdr, body, codec, optional, mut sc)?
+        let raw = if page.in_page_buf { sc.page_buf.view_of() } else { body }
+        let payload = raw[page.val_start..page.val_start + page.val_len]
+        let dictionary = page.encoding == .PlainDictionary || page.encoding == .RleDictionary
+        if dictionary {
+            if !has_dict && page.non_null != 0 { fail .InvalidDictionary }
+            decode_dict_codes(payload, page.non_null, mut sc.codes)?
+        } else if page.encoding != .Plain {
+            fail .UnsupportedEncoding { code: encoding_code(page.encoding) }
+        }
+        let at: u64 = 0
+        let code: u64 = 0
+        for row in 0..page.num_values {
+            if !page.all_valid && !bitset_test(sc.def_bits, row) {
+                if row < take - seen { out.push(.None) }
+                continue
+            }
+            let value: [u8] = if dictionary {
+                let index = sc.codes[code].to_u64()
+                code += 1
+                if index >= dict_len { fail .InvalidDictionary }
+                sc.dict_str_data.view_of()[sc.dict_str_off[index]..sc.dict_str_off[index + 1]]
+            } else {
+                if payload.len() - at < 4 { fail .Truncated }
+                let len = std.bytes.load_u32_le(payload, at).to_u64()
+                at += 4
+                if len > payload.len() - at { fail .Truncated }
+                let start = at
+                at += len
+                payload[start..at]
+            }
+            if row < take - seen {
+                if value.len() > MAX_PAGE_BYTES - bytes { fail .SizeLimit }
+                let text = std.text.from_utf8_slice(value) catch {
+                    std.Malformed => fail Error.InvalidPage,
+                }
+                bytes += value.len()
+                out.push(.Some(text))
+            }
+        }
+        if !dictionary && at != payload.len() { fail .InvalidPage }
+        seen += page.num_values
+    }
+}

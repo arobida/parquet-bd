@@ -1,0 +1,111 @@
+namespace parquet_bd
+
+priv fn utf8_file(body: [u8], rows: i64, encoding: i32, dictionary: [u8], dictionary_rows: i32) -> std.bytes.Bytes {
+    build_minimal_parquet("text", 6, 0, 0, encoding, rows, body, body.len().to_i32(), false, 0, 0, false,
+        dictionary, dictionary_rows, dictionary.len().to_i32(), false, 0, 0)
+}
+
+test "UTF-8 materialization preserves empty strings and applies row limits" {
+    let body = std.bytes.Bytes.new()
+    for text in ["alpha", "", "café 猫"] {
+        body.push_u32_le(text.len().to_u32())
+        body.push_str(text)
+    }
+    let file = utf8_file(body, 3, 0, [], 0)
+    let meta = read_metadata_slice(file)?
+    let expected: Vec<Option<str>> = [.Some("alpha"), .Some(""), .Some("café 猫")]
+    assert read_utf8_column_slice(file, meta, 0, 0)? == expected
+    assert read_utf8_column_slice(file, meta, 0, 1)? == expected.slice(0, 1)
+    assert read_utf8_column_slice(file, meta, 0, 10)? == expected
+}
+
+test "UTF-8 materialization validates types indices payloads and dictionaries" {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(1)
+    body.push_byte(255)
+    let invalid = utf8_file(body, 1, 0, [], 0)
+    let invalid_meta = read_metadata_slice(invalid)?
+    let result: Option<Vec<Option<str>>> = try read_utf8_column_slice(invalid, invalid_meta, 0, 0)
+    assert result is .None
+    let result: Option<Vec<Option<str>>> = try read_utf8_column_slice(invalid, invalid_meta, 1, 0)
+    assert result is .None
+    let truncated = utf8_file([10, 0, 0, 0], 1, 0, [], 0)
+    let result: Option<Vec<Option<str>>> = try read_utf8_column_slice(truncated, read_metadata_slice(truncated)?, 0, 0)
+    assert result is .None
+    let missing = utf8_file([0, 2, 0], 1, 8, [], 0)
+    let result: Option<Vec<Option<str>>> = try read_utf8_column_slice(missing, read_metadata_slice(missing)?, 0, 0)
+    assert result is .None
+    let integer = build_minimal_parquet("x", 1, 0, 0, 0, 1, [0, 0, 0, 0], 4, false, 0, 0, false,
+        [], 0, 0, false, 0, 0)
+    let result: Option<Vec<Option<str>>> = try read_utf8_column_slice(integer, read_metadata_slice(integer)?, 0, 0)
+    assert result is .None
+}
+
+test "UTF-8 dictionary materialization checks codes and bounds expanded output" {
+    let dictionary = std.bytes.Bytes.new()
+    dictionary.push_u32_le(1)
+    dictionary.push_str("x")
+    let file = utf8_file([0, 6, 0], 3, 8, dictionary, 1)
+    let expected: Vec<Option<str>> = [.Some("x"), .Some("x"), .Some("x")]
+    assert read_utf8_column_slice(file, read_metadata_slice(file)?, 0, 0)? == expected
+    let invalid = utf8_file([1, 2, 1], 1, 8, dictionary, 1)
+    let result: Option<Vec<Option<str>>> = try read_utf8_column_slice(invalid, read_metadata_slice(invalid)?, 0, 0)
+    assert result is .None
+    let sc = QueryScratch.new()
+    let out: Vec<Option<str>> = []
+    let bytes = MAX_PAGE_BYTES
+    let meta = read_metadata_slice(file)?
+    let (codec, rows, start, len) = resolve_chunk_loc(meta, 0, 0, file.len())?
+    let result: Option<()> = try read_utf8_chunk(file.view_of()[start..start + len], codec, false, rows, rows, mut sc, mut out, mut bytes)
+    assert result is .None
+    assert out.is_empty()
+    assert bytes == MAX_PAGE_BYTES
+}
+
+test "UTF-8 materialization matches nullable multi-row-group PyArrow text" {
+    // tokenlearn-vocab/fixtures/parquet/text-plain-v1.parquet, PyArrow 22.0.0.
+    let file = std.enc.base64_decode_vec("UEFSMRUAFSYVJiwVBBUAFQYVBhw2ACgFYWxwaGEYABERAAAAAgAAAAQBBQAAAGFscGhhAAAAABUAFSwVLCwVBBUAFQYVBhwYCAEAAAAAAAAAGAgAAAAAAAAAABYAKAgBAAAAAAAAABgIAAAAAAAAAAAREQAAAAIAAAAEAQAAAAAAAAAAAQAAAAAAAAAVABUmFSYsFQQVABUGFQYcNgIoCWNhZsOpIOeMqxgJY2Fmw6kg54yrEREAAAACAAAAAwIJAAAAY2Fmw6kg54yrFQAVLBUsLBUEFQAVBhUGHBgIAwAAAAAAAAAYCAIAAAAAAAAAFgAoCAMAAAAAAAAAGAgCAAAAAAAAABERAAAAAgAAAAQBAgAAAAAAAAADAAAAAAAAABUAFToVOiwVBBUAFQYVBhw2ACgKbGluZQpicmVhaxgFYWxwaGEREQAAAAIAAAAEAQoAAABsaW5lCmJyZWFrBQAAAGFscGhhFQAVLBUsLBUEFQAVBhUGHBgIBQAAAAAAAAAYCAQAAAAAAAAAFgAoCAUAAAAAAAAAGAgEAAAAAAAAABERAAAAAgAAAAQBBAAAAAAAAAAFAAAAAAAAABUEGTw1ABgGc2NoZW1hFQQAFQwlAhgEdGV4dCUATBwAAAAVBCUCGAdpZ25vcmVkABYMGTwZLCYAHBUMGSUGABkYBHRleHQVABYEFmYWZiYIPDYAKAVhbHBoYRgAEREAGRwVABUAFQIAPBYKGQYZJgAEAAAAJgAcFQQZJQYAGRgHaWdub3JlZBUAFgQWqgEWqgEmbjwYCAEAAAAAAAAAGAgAAAAAAAAAABYAKAgBAAAAAAAAABgIAAAAAAAAAAAREQAZHBUAFQAVAgA8KQYZJgAEAAAAFpACFgQmCBaQAgAZLCYAHBUMGSUGABkYBHRleHQVABYEFoABFoABJpgCPDYCKAljYWbDqSDnjKsYCWNhZsOpIOeMqxERABkcFQAVABUCADwWEhkGGSYCAgAAACYAHBUEGSUGABkYB2lnbm9yZWQVABYEFqoBFqoBJpgDPBgIAwAAAAAAAAAYCAIAAAAAAAAAFgAoCAMAAAAAAAAAGAgCAAAAAAAAABERABkcFQAVABUCADwpBhkmAAQAAAAWqgIWBCaYAhaqAgAZLCYAHBUMGSUGABkYBHRleHQVABYEFo4BFo4BJsIEPDYAKApsaW5lCmJyZWFrGAVhbHBoYRERABkcFQAVABUCADwWHhkGGSYABAAAACYAHBUEGSUGABkYB2lnbm9yZWQVABYEFqoBFqoBJtAFPBgIBQAAAAAAAAAYCAQAAAAAAAAAFgAoCAUAAAAAAAAAGAgEAAAAAAAAABERABkcFQAVABUCADwpBhkmAAQAAAAWuAIWBCbCBBa4AgAZHBgMQVJST1c6c2NoZW1hGPgBLy8vLy83QUFBQUFRQUFBQUFBQUtBQXdBQmdBRkFBZ0FDZ0FBQUFBQkJBQU1BQUFBQ0FBSUFBQUFCQUFJQUFBQUJBQUFBQUlBQUFCUUFBQUFCQUFBQU1qLy8vOEFBQUVDRUFBQUFDQUFBQUFFQUFBQUFBQUFBQWNBQUFCcFoyNXZjbVZrQUFnQURBQUlBQWNBQ0FBQUFBQUFBQUZBQUFBQUVBQVVBQWdBQmdBSEFBd0FBQUFRQUJBQUFBQUFBQUVGRUFBQUFCd0FBQUFFQUFBQUFBQUFBQVFBQUFCMFpYaDBBQUFBQUFRQUJBQUVBQUFBQUFBQUFBPT0AGCBwYXJxdWV0LWNwcC1hcnJvdyB2ZXJzaW9uIDIyLjAuMBksHAAAHAAAAI0DAABQQVIx", .Standard)?
+    let meta = read_metadata_slice(file)?
+    let expected: Vec<Option<str>> = [.Some("alpha"), .Some(""), .None, .Some("café 猫"), .Some("line\nbreak"), .Some("alpha")]
+    let limits: [u64; 5] = [0, 1, 3, 6, 10]
+    for limit in limits {
+        let count = if limit == 0 { expected.len() } else { std.num.min(limit, expected.len()) }
+        assert read_utf8_column_slice(file, meta, find_column(meta, "text")?, limit)? == expected.slice(0, count)
+    }
+}
+
+test "UTF-8 materialization matches PyArrow Zstd dictionaries and V2 nulls" {
+    // tokenlearn-vocab/fixtures/parquet/text-dictionary-v2.parquet, PyArrow 22.0.0.
+    let file = std.enc.base64_decode_vec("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", .Standard)?
+    let meta = read_metadata_slice(file)?
+    let expected: Vec<Option<str>> = [.Some("alpha"), .Some(""), .None, .Some("café 猫"), .Some("line\nbreak"), .Some("alpha")]
+    let limits: [u64; 5] = [0, 1, 3, 6, 10]
+    for limit in limits {
+        let count = if limit == 0 { expected.len() } else { std.num.min(limit, expected.len()) }
+        assert read_utf8_column_slice(file, meta, 0, limit)? == expected.slice(0, count)
+    }
+}
+
+test "UTF-8 chunks reject every truncated prefix and excessive output rows" {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(1)
+    body.push_str("x")
+    let file = utf8_file(body, 1, 0, [], 0)
+    let meta = read_metadata_slice(file)?
+    let (codec, rows, start, len) = resolve_chunk_loc(meta, 0, 0, file.len())?
+    for prefix in 0..len {
+        let sc = QueryScratch.new()
+        let out: Vec<Option<str>> = []
+        let bytes: u64 = 0
+        let result: Option<()> = try read_utf8_chunk(file.view_of()[start..start + prefix], codec, false, rows, rows, mut sc, mut out, mut bytes)
+        assert result is .None
+    }
+    meta.row_groups[0].num_rows = (MAX_LIST_LEN + 1).to_i64()
+    if meta.row_groups[0].columns[0].meta_data is .Some(stored) {
+        let cm = stored.clone()
+        cm.num_values = meta.row_groups[0].num_rows
+        meta.row_groups[0].columns[0].meta_data = .Some(cm)
+    }
+    let result: Option<Vec<Option<str>>> = try read_utf8_column_slice(file, meta, 0, 0)
+    assert result is .None
+}
