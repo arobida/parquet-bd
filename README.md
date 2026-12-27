@@ -10,7 +10,7 @@ see [NOTICE.md](NOTICE.md) and [LICENSE](LICENSE).
 ## Install and verify
 
 ```sh
-blood pkg add github:arobida/parquet-bd@v0.1.0 --name parquet_bd
+blood pkg add github:arobida/parquet-bd@v0.2.0 --name parquet_bd
 ```
 
 From this repository, run `blood test`, `blood check` and `blood lint`.
@@ -46,6 +46,7 @@ Other entry points over `[u8]`:
 - `parquet_bd.sum_column_slice(file, meta, col_idx)` — exact 128-bit signed sum (`I128`), non-null count, and null count for `INT32` / `INT64` columns.
 - `parquet_bd.stats_column_slice(file, meta, col_idx)` — exact count, nulls, and min/max across `INT32`, `INT64`, `DOUBLE`, and `BYTE_ARRAY` columns.
 - `parquet_bd.read_utf8_column_slice(file, meta, col_idx, limit)` — owned `Vec<Option<str>>` for a flat `BYTE_ARRAY` column, with UTF-8 validation and nulls preserved. `limit` counts input rows; 0 reads all. Supports plain and dictionary values, V1/V2 pages and the existing codecs. Skips later pages/row groups once the limit is reached; this is not whole-file validation. Output is bounded by `MAX_LIST_LEN` rows and `MAX_PAGE_BYTES` text bytes. Metadata must be parsed from the same file.
+- `parquet_bd.read_int64_column_slice(file, meta, col_idx, limit)` — owned `Vec<Option<i64>>` for a flat `INT64` column, with nulls preserved. Same plain/dictionary, page, codec and limit rules as `read_utf8_column_slice`; output is bounded by `MAX_LIST_LEN` rows.
 - `parquet_bd.read_float_list_column_slice(file, meta, col_idx, limit)` — owned `Vec<Option<Vec<Option<f32>>>>` for a top-level three-level `LIST` of `FLOAT`. Preserves null lists, empty lists, null elements and floating-point bit patterns. Supports required/optional lists and elements, plain/dictionary values, V1/V2 RLE levels and the existing codecs. Limits count rows (0 reads all); V1 rows spanning pages are completed before returning, so a limit can require reading the next page. Output is bounded by `MAX_LIST_LEN` rows and total elements. Metadata must be parsed from the same file.
 - `parquet_bd.row_group_can_match(meta, rg_idx, preds)` / `parquet_bd.stats_can_match(st, num_rows, leaf, pred)` — conservative row-group pruning checks.
 
