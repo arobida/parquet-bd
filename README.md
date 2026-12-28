@@ -112,14 +112,14 @@ not legacy BIT_PACKED level encoding.
 - `snappy.blood` — pure-Blood raw Snappy block decompressor (with 22x expansion-ratio guard) and page codec dispatch reusing `std.compress.zstd` and `std.compress.gzip`.
 - `encoding.blood` — selection/null bitsets, RLE/Bit-Packed hybrid decoder, SWAR dictionary-code filter and sum kernels, and `DELTA_BINARY_PACKED` decoder.
 - `reader.blood` — pure byte-slice reader (`read_metadata_slice`, `sum_column_slice`, `stats_column_slice`, `filter_sum_slice`), dictionary pushdown, late materialization, and row-group pruning.
-- `reader/json.blood` — flat and standard nested LIST/STRUCT materialization to `std.json.Value`, including multi-leaf struct merging.
+- `reader/json.blood` — flat and standard nested LIST/STRUCT/MAP materialization to `std.json.Value`, including multi-leaf struct merging.
 
 ## Supported vs Missing
 
 | Area | Supported | Missing |
 |---|---|---|
 | Direction | Read-only (`[u8]` slices) | Writer; streaming or positioned file I/O |
-| Pages | Parquet V1 (`DataPage`) and V2 (`DataPageV2`), flat columns, standard LIST/STRUCT JSON materialization and top-level three-level FLOAT/DOUBLE LISTs | External `file_path` chunks |
+| Pages | Parquet V1 (`DataPage`) and V2 (`DataPageV2`), flat columns, standard LIST/STRUCT/MAP JSON materialization and top-level three-level FLOAT/DOUBLE LISTs | External `file_path` chunks |
 | Metadata | Thrift TCompactProtocol footer and page headers, `FileMetaData.column_orders` | Bloom filters, Parquet `ColumnIndex` / `OffsetIndex` |
 | Repetition | `REQUIRED` and `OPTIONAL` (flat null bitmaps); RLE definition/repetition levels for standard LIST/MAP/STRUCT trees | Non-standard repeated groups, legacy BIT_PACKED LIST/MAP levels |
 | Physical types | `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `BOOLEAN`, `BYTE_ARRAY`, `INT96` (as i64 nanos), `FIXED_LEN_BYTE_ARRAY` (raw bytes) (sums over `INT32`/`INT64` into `I128`), `FLOAT`/`DOUBLE` LIST elements | `DECIMAL` decoding; flat FLOAT aggregates |
@@ -127,4 +127,4 @@ not legacy BIT_PACKED level encoding.
 | Compression | `UNCOMPRESSED`, `SNAPPY`, `ZSTD` (`std.compress.zstd`), `GZIP` (`std.compress.gzip`) | `LZ4`, `LZ4_RAW`, `BROTLI`, `LZO` |
 | Statistics pruning | Row-group min/max pruning (requires `TYPE_DEFINED_ORDER` and modern `min_value`/`max_value`; signed integers, finite `DOUBLE` excluding `!=`, and lexicographic `BYTE_ARRAY`; skips unsigned integers and `DECIMAL`/`INTERVAL`/`UUID`; NaN-safe; prunes empty/all-null row groups) plus exported `stats_can_match` helper | Automatic per-page statistics pruning, unsigned min/max pruning |
 | Integrity & security | Bounded Thrift nesting, footer/page/list/row-group size limits, expansion-ratio guard, duplicate-dictionary and signed-zero handling | Page CRC verification, modular encryption |
-| Query API | Nested metadata inspection; flat exact `sum`, exact `stats`, predicate `filter_sum`; nullable scalar, FLOAT/DOUBLE LIST and standard LIST/STRUCT JSON materialization | MAP/non-standard repetition and general row materialization |
+| Query API | Nested metadata inspection; flat exact `sum`, exact `stats`, predicate `filter_sum`; nullable scalar, FLOAT/DOUBLE LIST and standard LIST/STRUCT/MAP JSON materialization | Non-standard repetition and general row materialization |
