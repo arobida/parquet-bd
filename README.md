@@ -10,11 +10,11 @@ see [NOTICE.md](NOTICE.md) and [LICENSE](LICENSE).
 ## Install and verify
 
 ```sh
-blood pkg add github:arobida/parquet-bd@v0.2.0 --name parquet_bd
+blood pkg add github:arobida/parquet-bd@v0.7.0 --name parquet_bd
 ```
 
 From this repository, run `blood test`, `blood check` and `blood lint`.
-The package contains 86 tests, including PyArrow fixtures and malformed-input
+The package contains 88 tests, including PyArrow fixtures and malformed-input
 controls. It is a library, not a CLI. The only dependency is Blood's pure-Blood
 `snappy` package; `package.lock` pins it to the 0.0.25 baseline.
 
@@ -55,6 +55,7 @@ Other entry points over `[u8]`:
 - `parquet_bd.read_fixed_len_binary_column_slice(file, meta, col_idx, limit)` — owned `Vec<Option<std.bytes.Bytes>>` for a flat `FIXED_LEN_BYTE_ARRAY` column, `type_length` bytes per value. `PLAIN` only; dictionary pages are rejected.
 - `parquet_bd.read_float_list_column_slice(file, meta, col_idx, limit)` — owned `Vec<Option<Vec<Option<f32>>>>` for a top-level three-level `LIST` of `FLOAT`. Preserves null lists, empty lists, null elements and floating-point bit patterns. Supports required/optional lists and elements, plain/dictionary values, V1/V2 RLE levels and the existing codecs. Limits count rows (0 reads all); V1 rows spanning pages are completed before returning, so a limit can require reading the next page. Output is bounded by `MAX_LIST_LEN` rows and total elements. Metadata must be parsed from the same file.
 - `parquet_bd.read_double_list_column_slice(file, meta, col_idx, limit)` — owned `Vec<Option<Vec<Option<f64>>>>` for a top-level three-level `LIST` of `DOUBLE`, with the same list/element null, encoding, page and limit rules as the FLOAT reader, including non-finite and signed-zero bit patterns.
+- `parquet_bd.read_json_column_slice(file, meta, column, limit)` — owned `Vec<std.json.Value>` for a top-level flat column or standard LIST/STRUCT tree, including nested lists and lists of structs. Preserves nulls and empty lists, merges all leaves of a struct, validates UTF-8, converts INT96 to nanoseconds and fixed-length binary to lowercase hex, and rejects non-finite floats. Supports the same plain/dictionary values, V1/V2 RLE levels, codecs, row limits and allocation bounds as the typed readers.
 - `parquet_bd.row_group_can_match(meta, rg_idx, preds)` / `parquet_bd.stats_can_match(st, num_rows, leaf, pred)` — conservative row-group pruning checks.
 
 Metadata resolves nested schema trees into leaves with dotted names, paths,
@@ -76,18 +77,19 @@ Integer predicate literals are signed 64-bit values. For non-null unsigned value
 - `snappy.blood` — pure-Blood raw Snappy block decompressor (with 22x expansion-ratio guard) and page codec dispatch reusing `std.compress.zstd` and `std.compress.gzip`.
 - `encoding.blood` — selection/null bitsets, RLE/Bit-Packed hybrid decoder, SWAR dictionary-code filter and sum kernels, and `DELTA_BINARY_PACKED` decoder.
 - `reader.blood` — pure byte-slice reader (`read_metadata_slice`, `sum_column_slice`, `stats_column_slice`, `filter_sum_slice`), dictionary pushdown, late materialization, and row-group pruning.
+- `reader/json.blood` — flat and standard nested LIST/STRUCT materialization to `std.json.Value`, including multi-leaf struct merging.
 
 ## Supported vs Missing
 
 | Area | Supported | Missing |
 |---|---|---|
 | Direction | Read-only (`[u8]` slices) | Writer; streaming or positioned file I/O |
-| Pages | Parquet V1 (`DataPage`) and V2 (`DataPageV2`), flat columns and top-level three-level FLOAT/DOUBLE LISTs | Other nested materialization, external `file_path` chunks |
+| Pages | Parquet V1 (`DataPage`) and V2 (`DataPageV2`), flat columns, standard LIST/STRUCT JSON materialization and top-level three-level FLOAT/DOUBLE LISTs | External `file_path` chunks |
 | Metadata | Thrift TCompactProtocol footer and page headers, `FileMetaData.column_orders` | Bloom filters, Parquet `ColumnIndex` / `OffsetIndex` |
-| Repetition | `REQUIRED` and `OPTIONAL` (flat null bitmaps); RLE definition/repetition levels for three-level FLOAT/DOUBLE LISTs | Other repeated/nested materialization, legacy BIT_PACKED LIST levels |
+| Repetition | `REQUIRED` and `OPTIONAL` (flat null bitmaps); RLE definition/repetition levels for standard LIST/STRUCT trees | MAP and non-standard repeated groups, legacy BIT_PACKED LIST levels |
 | Physical types | `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `BOOLEAN`, `BYTE_ARRAY`, `INT96` (as i64 nanos), `FIXED_LEN_BYTE_ARRAY` (raw bytes) (sums over `INT32`/`INT64` into `I128`), `FLOAT`/`DOUBLE` LIST elements | `DECIMAL` decoding; flat FLOAT aggregates |
 | Encodings | `PLAIN`, `PLAIN_DICTIONARY`, `RLE_DICTIONARY`, `RLE` and legacy `BIT_PACKED` def levels, `DELTA_BINARY_PACKED` (`INT32`/`INT64`) | `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` |
 | Compression | `UNCOMPRESSED`, `SNAPPY`, `ZSTD` (`std.compress.zstd`), `GZIP` (`std.compress.gzip`) | `LZ4`, `LZ4_RAW`, `BROTLI`, `LZO` |
 | Statistics pruning | Row-group min/max pruning (requires `TYPE_DEFINED_ORDER` and modern `min_value`/`max_value`; signed integers, finite `DOUBLE` excluding `!=`, and lexicographic `BYTE_ARRAY`; skips unsigned integers and `DECIMAL`/`INTERVAL`/`UUID`; NaN-safe; prunes empty/all-null row groups) plus exported `stats_can_match` helper | Automatic per-page statistics pruning, unsigned min/max pruning |
 | Integrity & security | Bounded Thrift nesting, footer/page/list/row-group size limits, expansion-ratio guard, duplicate-dictionary and signed-zero handling | Page CRC verification, modular encryption |
-| Query API | Nested metadata inspection; flat exact `sum`, exact `stats`, predicate `filter_sum`; nullable UTF-8, INT32/INT64/FLOAT/DOUBLE/BOOLEAN and FLOAT/DOUBLE LIST materialization | Other column types and general row materialization |
+| Query API | Nested metadata inspection; flat exact `sum`, exact `stats`, predicate `filter_sum`; nullable scalar, FLOAT/DOUBLE LIST and standard LIST/STRUCT JSON materialization | MAP/non-standard repetition and general row materialization |
