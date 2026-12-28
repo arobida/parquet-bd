@@ -240,6 +240,7 @@ pub struct SchemaElement {
     pub is_unsigned: bool,
     pub is_non_lex_bytes: bool,
     pub is_list: bool,
+    pub is_map: bool,
 }
 
 /// Resolved leaf descriptor; paths exclude the root schema element.
@@ -460,19 +461,20 @@ priv fn decode_int_type_is_unsigned(data: [u8], mut cur: ThriftCursor, depth: u6
     }
 }
 
-/// Decode `SchemaElement.logicalType`, returning unsigned, non-lexicographic and LIST flags.
-priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> (bool, bool, bool) fails { Error } {
+/// Decode `SchemaElement.logicalType`, returning unsigned, non-lexicographic, LIST and MAP flags.
+priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> (bool, bool, bool, bool) fails { Error } {
     if depth > MAX_THRIFT_DEPTH {
         fail .DepthLimit
     }
     let is_unsigned: bool = false
     let is_non_lex: bool = false
     let is_list = false
+    let is_map = false
     let last_id: i16 = 0
     loop {
         let fh = thrift_read_field_header(data, mut cur, mut last_id)?
         if fh.wire_type == CT_STOP {
-            return (is_unsigned, is_non_lex, is_list)
+            return (is_unsigned, is_non_lex, is_list, is_map)
         }
         if fh.field_id == 10 && fh.wire_type == CT_STRUCT {
             is_unsigned = decode_int_type_is_unsigned(data, mut cur, depth + 1)?
@@ -480,6 +482,7 @@ priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> (b
             is_non_lex = true
             thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
         } else {
+            if fh.field_id == 2 && fh.wire_type == CT_STRUCT { is_map = true }
             if fh.field_id == 3 && fh.wire_type == CT_STRUCT { is_list = true }
             thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
         }
@@ -525,6 +528,7 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
     let is_unsigned: bool = false
     let is_non_lex_bytes: bool = false
     let is_list = false
+    let is_map = false
     let last_id: i16 = 0
     loop {
         let fh = thrift_read_field_header(data, mut cur, mut last_id)?
@@ -545,6 +549,7 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
                 is_unsigned: is_unsigned,
                 is_non_lex_bytes: is_non_lex_bytes,
                 is_list,
+                is_map,
             }
         }
         if fh.field_id == 1 && fh.wire_type == CT_I32 {
@@ -561,6 +566,7 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
         } else if fh.field_id == 6 && fh.wire_type == CT_I32 {
             let ct: i32 = thrift_read_i32(data, mut cur)?
             converted_type = .Some(ct)
+            if ct == 1 { is_map = true }
             if ct == 3 { is_list = true }
             // ConvertedType: UINT_8=11, UINT_16=12, UINT_32=13, UINT_64=14; DECIMAL=5, INTERVAL=21.
             if ct >= 11 && ct <= 14 {
@@ -576,8 +582,9 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
         } else if fh.field_id == 9 && fh.wire_type == CT_I32 {
             field_id = .Some(thrift_read_i32(data, mut cur)?)
         } else if fh.field_id == 10 && fh.wire_type == CT_STRUCT {
-            let (lt_unsigned, lt_non_lex, lt_list) = decode_logical_type(data, mut cur, depth + 1)?
+            let (lt_unsigned, lt_non_lex, lt_list, lt_map) = decode_logical_type(data, mut cur, depth + 1)?
             if lt_list { is_list = true }
+            if lt_map { is_map = true }
             if lt_unsigned {
                 is_unsigned = true
             }

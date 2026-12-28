@@ -63,9 +63,17 @@ test "JSON V2 validates exact full and Arrow slot null counts for nested lists a
         schema_node("value", .Some(.Int32), .Some(.Optional), .None),
     ]
     assert_json_v2_nulls(flat, 0)?
+    let map_schema: Vec<SchemaElement> = [
+        schema_node("root", .None, .None, .Some(1)),
+        schema_node("map", .None, .Some(.Optional), .Some(1)),
+        schema_node("key_value", .None, .Some(.Repeated), .Some(1)),
+        schema_node("value", .Some(.Int32), .Some(.Optional), .None),
+    ]
+    map_schema[1].is_map = true
+    assert_json_v2_nulls(map_schema, 2)?
 }
 
-test "JSON rejects populated MAP-shaped and nonstandard repeated trees" {
+test "JSON rejects populated unannotated MAP-shaped, malformed MAP, and legacy two-level LIST trees" {
     let schema: Vec<SchemaElement> = [
         schema_node("root", .None, .None, .Some(1)),
         schema_node("map", .None, .Some(.Optional), .Some(1)),
@@ -82,6 +90,17 @@ test "JSON rejects populated MAP-shaped and nonstandard repeated trees" {
         .Err(Error.UnsupportedSchema { .. }) => (),
         _ => assert false,
     }
+    // Annotated MAP with a repeated key child is malformed.
+    schema[1].is_map = true
+    schema[3].repetition = .Some(.Repeated)
+    let bad_map_leaves = build_leaves(schema, [])?
+    let bad_map = try assemble_json_rows(schema, 1, bad_map_leaves[0], events, 1)
+    match bad_map {
+        .Err(Error.UnsupportedSchema { .. }) => (),
+        _ => assert false,
+    }
+    schema[1].is_map = false
+    schema[3].repetition = .Some(.Required)
     // A two-level LIST has a repeated primitive instead of a repeated single-child group.
     schema[1].is_list = true
     schema[2] = schema_node("element", .Some(.Int32), .Some(.Repeated), .None)

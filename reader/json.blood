@@ -310,10 +310,52 @@ priv fn json_list_parts(schema: Vec<SchemaElement>, list: u64) -> (u64, u64) fai
     (repeated, repeated + 1)
 }
 
+priv fn json_map_parts(schema: Vec<SchemaElement>, map: u64) -> (u64, u64, u64) fails { Error } {
+    let node = schema[map]
+    if !node.is_map || node.repetition == .Some(.Repeated) || node.num_children != .Some(1) {
+        fail .UnsupportedSchema { msg: "only standard three-level MAP groups are supported" }
+    }
+    let repeated = map + 1
+    if repeated >= schema.len() || schema[repeated].repetition != .Some(.Repeated) || schema[repeated].num_children != .Some(2) {
+        fail .UnsupportedSchema { msg: "only standard three-level MAP groups are supported" }
+    }
+    let key = repeated + 1
+    let val = key
+    json_skip_schema(schema, mut val)?
+    if key >= schema.len() || val >= schema.len() {
+        fail .UnsupportedSchema { msg: "only standard three-level MAP groups are supported" }
+    }
+    if schema[key].repetition == .Some(.Repeated) || schema[val].repetition == .Some(.Repeated) {
+        fail .UnsupportedSchema { msg: "only standard three-level MAP groups are supported" }
+    }
+    (repeated, key, val)
+}
+
+priv enum JsonNode {
+    Null,
+    Scalar { value: std.json.Value },
+    List { items: Vec<JsonNode> },
+    Object { keys: Vec<str>, values: Vec<JsonNode> },
+    Map { keys: Vec<Option<JsonNode>>, values: Vec<Option<JsonNode>> },
+}
+
+priv fn JsonNode.duplicate(n: JsonNode) -> JsonNode {
+    match n {
+        .Null => JsonNode.Null,
+        .Scalar { value } => JsonNode.Scalar { value: value.clone() },
+        .List { items } => JsonNode.List { items: [x.duplicate() for x in items] },
+        .Object { keys, values } => JsonNode.Object { keys: [k.clone() for k in keys], values: [v.duplicate() for v in values] },
+        .Map { keys, values } => JsonNode.Map {
+            keys: [if k is .Some(x) { .Some(x.duplicate()) } else { .None } for k in keys],
+            values: [if v is .Some(x) { .Some(x.duplicate()) } else { .None } for v in values],
+        },
+    }
+}
+
 priv fn build_json_value(
     schema: Vec<SchemaElement>, index: u64, path: Vec<str>, depth: u64,
     events: [JsonEvent], mut at: u64, base_def: u64, base_rep: u64,
-) -> std.json.Value fails { Error } {
+) -> JsonNode fails { Error } {
     if index >= schema.len() || at >= events.len() || depth >= path.len() { fail .InvalidPage }
     let node = schema[index]
     if node.name != path[depth] { fail .InvalidPage }
@@ -322,16 +364,16 @@ priv fn build_json_value(
     }
     let def = base_def + if node.repetition == .Some(.Required) { 0 } else { 1 }
     if node.phys_type is .Some(_) {
-        if depth + 1 != path.len() || node.repetition == .Some(.Repeated) { fail .UnsupportedSchema { msg: "only flat leaves and standard LIST repetition are supported" } }
+        if depth + 1 != path.len() || node.repetition == .Some(.Repeated) { fail .UnsupportedSchema { msg: "only flat leaves and standard LIST/MAP repetition are supported" } }
         let event = events[at]
         at += 1
         if event.definition > def { fail .InvalidPage }
-        return event.value.clone()
+        return JsonNode.Scalar { value: event.value.clone() }
     }
-    if node.repetition == .Some(.Repeated) { fail .UnsupportedSchema { msg: "repeated groups outside standard LISTs are unsupported" } }
+    if node.repetition == .Some(.Repeated) { fail .UnsupportedSchema { msg: "repeated groups outside standard LIST/MAP are unsupported" } }
     if node.repetition == .Some(.Optional) && events[at].definition < def {
         at += 1
-        return std.json.Value.Null
+        return JsonNode.Null
     }
     if node.is_list {
         let (repeated, element) = json_list_parts(schema, index)?
@@ -342,28 +384,51 @@ priv fn build_json_value(
         let repeated_rep = base_rep + 1
         if events[at].definition < repeated_def {
             at += 1
-            let empty = std.buf.new<std.json.Value>()
-            return std.json.Value.List { items: move empty }
+            return JsonNode.List { items: [] }
         }
-        let items = std.buf.new<std.json.Value>()
+        let items: Vec<JsonNode> = []
         let value = build_json_value(schema, element, path, depth + 2, events, mut at, repeated_def, repeated_rep)?
         items.push(value)
         while at < events.len() && events[at].repetition == repeated_rep {
             let value = build_json_value(schema, element, path, depth + 2, events, mut at, repeated_def, repeated_rep)?
             items.push(value)
         }
-        return std.json.Value.List { items: move items }
+        return JsonNode.List { items }
+    }
+    if node.is_map {
+        let (repeated, key_idx, val_idx) = json_map_parts(schema, index)?
+        if depth + 2 >= path.len() || schema[repeated].name != path[depth + 1] {
+            fail .InvalidPage
+        }
+        let child_name = path[depth + 2]
+        let is_key = child_name == schema[key_idx].name
+        let child_idx = if is_key { key_idx } else if child_name == schema[val_idx].name { val_idx } else { fail .InvalidPage }
+        let repeated_def = def + 1
+        let repeated_rep = base_rep + 1
+        if events[at].definition < repeated_def {
+            at += 1
+            return JsonNode.Map { keys: [], values: [] }
+        }
+        let keys: Vec<Option<JsonNode>> = []
+        let values: Vec<Option<JsonNode>> = []
+        let first = build_json_value(schema, child_idx, path, depth + 2, events, mut at, repeated_def, repeated_rep)?
+        if is_key { keys.push(.Some(first)); values.push(.None) }
+        else { keys.push(.None); values.push(.Some(first)) }
+        while at < events.len() && events[at].repetition == repeated_rep {
+            let item = build_json_value(schema, child_idx, path, depth + 2, events, mut at, repeated_def, repeated_rep)?
+            if is_key { keys.push(.Some(item)); values.push(.None) }
+            else { keys.push(.None); values.push(.Some(item)) }
+        }
+        return JsonNode.Map { keys, values }
     }
     if depth + 1 >= path.len() { fail .InvalidPage }
     let child = json_child(schema, index, path[depth + 1])?
     let value = build_json_value(schema, child, path, depth + 1, events, mut at, def, base_rep)?
-    let object = std.json.object()
-    object.push(path[depth + 1], value)
-    object.finish()
+    JsonNode.Object { keys: [path[depth + 1].clone()], values: [value] }
 }
 
-priv fn assemble_json_rows(schema: Vec<SchemaElement>, root: u64, leaf: LeafColumn, events: Vec<JsonEvent>, rows: u64) -> Vec<std.json.Value> fails { Error } {
-    let out: Vec<std.json.Value> = []
+priv fn assemble_json_nodes(schema: Vec<SchemaElement>, root: u64, leaf: LeafColumn, events: Vec<JsonEvent>, rows: u64) -> Vec<JsonNode> fails { Error } {
+    let out: Vec<JsonNode> = []
     let start: u64 = 0
     for _ in 0..rows {
         if start >= events.len() || events[start].repetition != 0 { fail .InvalidPage }
@@ -379,13 +444,20 @@ priv fn assemble_json_rows(schema: Vec<SchemaElement>, root: u64, leaf: LeafColu
     out
 }
 
+priv fn assemble_json_rows(schema: Vec<SchemaElement>, root: u64, leaf: LeafColumn, events: Vec<JsonEvent>, rows: u64) -> Vec<std.json.Value> fails { Error } {
+    let nodes = assemble_json_nodes(schema, root, leaf, events, rows)?
+    let out: Vec<std.json.Value> = []
+    for n in nodes { out.push(json_node_to_value(n)?) }
+    out
+}
+
 priv fn read_json_leaf(
     file: [u8], meta: FileMetaData, root: u64, col: u64, limit: u64,
     mut event_budget: u64, mut text_budget: u64,
-) -> Vec<std.json.Value> fails { Error } {
+) -> Vec<JsonNode> fails { Error } {
     let leaf = meta.leaves[col]
     let repeated_definition = json_repeated_definition(meta.schema, leaf)?
-    let out: Vec<std.json.Value> = []
+    let out: Vec<JsonNode> = []
     let sc = JsonScratch { query: QueryScratch.new(), definitions: [], repetitions: [] }
     for rg in 0..meta.row_groups.len() {
         if limit != 0 && out.len() == limit { break }
@@ -395,51 +467,103 @@ priv fn read_json_leaf(
         if take > MAX_LIST_LEN - out.len() { fail .SizeLimit }
         let events: Vec<JsonEvent> = []
         read_json_chunk(file[start..start + len], codec, leaf, repeated_definition, rows, values, take, mut sc, mut events, mut event_budget, mut text_budget)?
-        out.append_move(assemble_json_rows(meta.schema, root, leaf, events, take)?)
+        out.append_move(assemble_json_nodes(meta.schema, root, leaf, events, take)?)
     }
     out
 }
 
-priv fn merge_json(a: std.json.Value, b: std.json.Value) -> std.json.Value fails { Error } {
+priv fn merge_opt_json(a: Option<JsonNode>, b: Option<JsonNode>) -> Option<JsonNode> fails { Error } {
     match (a, b) {
-        (.Null, .Null) => std.json.Value.Null,
+        (.None, .None) => .None,
+        (.Some(x), .None) | (.None, .Some(x)) => .Some(x.duplicate()),
+        (.Some(x), .Some(y)) => .Some(merge_json(x, y)?),
+    }
+}
+
+priv fn merge_json(a: JsonNode, b: JsonNode) -> JsonNode fails { Error } {
+    match (a, b) {
+        (.Null, .Null) => JsonNode.Null,
         (.List { items: xs }, .List { items: ys }) => {
             if xs.len() != ys.len() { fail .InvalidPage }
-            let items = std.buf.new<std.json.Value>()
+            let items: Vec<JsonNode> = []
             for i in 0..xs.len() { items.push(merge_json(xs[i], ys[i])?) }
-            std.json.Value.List { items: move items }
+            JsonNode.List { items }
         },
         (.Object { keys: xk, values: xv }, .Object { keys: yk, values: yv }) => {
             if xk.len() != xv.len() || yk.len() != yv.len() { fail .InvalidPage }
-            let object = std.json.object()
+            let keys: Vec<str> = []
+            let values: Vec<JsonNode> = []
             for i in 0..xk.len() {
                 let found: Option<u64> = .None
                 for j in 0..yk.len() { if xk[i] == yk[j] { found = .Some(j); break } }
-                if found is .Some(j) { object.push(xk[i], merge_json(xv[i], yv[j])?) }
-                else { object.push(xk[i], xv[i].clone()) }
+                keys.push(xk[i].clone())
+                if found is .Some(j) { values.push(merge_json(xv[i], yv[j])?) }
+                else { values.push(xv[i].duplicate()) }
             }
             for j in 0..yk.len() {
-                let exists = for key in std.buf.view_of(xk) { if key == yk[j] { break true } } else { false }
-                if !exists { object.push(yk[j], yv[j].clone()) }
+                let exists = for key in xk { if key == yk[j] { break true } } else { false }
+                if !exists {
+                    keys.push(yk[j].clone())
+                    values.push(yv[j].duplicate())
+                }
             }
-            object.finish()
+            JsonNode.Object { keys, values }
+        },
+        (.Map { keys: xk, values: xv }, .Map { keys: yk, values: yv }) => {
+            if xk.len() != xv.len() || yk.len() != yv.len() || xk.len() != yk.len() { fail .InvalidPage }
+            let keys: Vec<Option<JsonNode>> = []
+            let values: Vec<Option<JsonNode>> = []
+            for i in 0..xk.len() {
+                keys.push(merge_opt_json(xk[i], yk[i])?)
+                values.push(merge_opt_json(xv[i], yv[i])?)
+            }
+            JsonNode.Map { keys, values }
         },
         _ => fail .InvalidPage,
     }
 }
 
-/// Materialize one top-level column as JSON values. Flat scalars, standard LISTs and STRUCTs
-/// (including LISTs of STRUCTs) preserve nulls and empty lists. BYTE_ARRAY becomes validated UTF-8,
-/// INT96 becomes nanoseconds since the Unix epoch, and FIXED_LEN_BYTE_ARRAY becomes lowercase hex.
-/// Non-finite floats are rejected. `limit` counts rows (0 reads all). Output rows, decoded events
-/// and UTF-8 bytes are bounded. Metadata must come from `read_metadata_slice` for the same file.
+priv fn json_node_to_value(node: JsonNode) -> std.json.Value fails { Error } {
+    match node {
+        .Null => std.json.Value.Null,
+        .Scalar { value } => value.clone(),
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for item in items { out.push(json_node_to_value(item)?) }
+            std.json.Value.List { items: move out }
+        },
+        .Object { keys, values } => {
+            let object = std.json.object()
+            for i in 0..keys.len() { object.push(keys[i], json_node_to_value(values[i])?) }
+            object.finish()
+        },
+        .Map { keys, values } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..keys.len() {
+                let .Some(k) = keys[i] else { fail .InvalidPage }
+                let .Some(v) = values[i] else { fail .InvalidPage }
+                let pair = std.buf.new<std.json.Value>()
+                pair.push(json_node_to_value(k)?)
+                pair.push(json_node_to_value(v)?)
+                out.push(std.json.Value.List { items: move pair })
+            }
+            std.json.Value.List { items: move out }
+        },
+    }
+}
+
+/// Materialize one top-level column as JSON values. Flat scalars, standard LISTs, MAPs (`[[k, v], ...]`),
+/// and STRUCTs (including nested combinations) preserve nulls and empty containers. BYTE_ARRAY becomes
+/// validated UTF-8, INT96 becomes nanoseconds since the Unix epoch, and FIXED_LEN_BYTE_ARRAY becomes
+/// lowercase hex. Non-finite floats are rejected. `limit` counts rows (0 reads all). Output rows,
+/// decoded events and UTF-8 bytes are bounded. Metadata must come from `read_metadata_slice` for the same file.
 pub fn read_json_column_slice(file: [u8], meta: FileMetaData, column: str, limit: u64) -> Vec<std.json.Value> fails { Error } {
     if meta.schema.is_empty() { fail .UnsupportedSchema { msg: "empty schema" } }
     let root = json_child(meta.schema, 0, column) catch {
         Error.UnsupportedSchema { .. } => fail Error.ColumnNotFound { name: column.clone() },
         _ => ?,
     }
-    let out: Vec<std.json.Value> = []
+    let nodes: Vec<JsonNode> = []
     let found = false
     let event_budget = MAX_LIST_LEN
     let text_budget = MAX_PAGE_BYTES
@@ -448,16 +572,18 @@ pub fn read_json_column_slice(file: [u8], meta: FileMetaData, column: str, limit
         if leaf.path.is_empty() || leaf.path[0] != column { continue }
         let partial = read_json_leaf(file, meta, root, col, limit, mut event_budget, mut text_budget)?
         if !found {
-            out = partial
+            nodes = partial
             found = true
         } else {
-            if out.len() != partial.len() { fail .InvalidPage }
-            for row in 0..out.len() {
-                let merged = merge_json(out[row], partial[row])?
-                out[row] = merged
+            if nodes.len() != partial.len() { fail .InvalidPage }
+            for row in 0..nodes.len() {
+                let merged = merge_json(nodes[row], partial[row])?
+                nodes[row] = merged
             }
         }
     }
     if !found { fail .ColumnNotFound { name: column.clone() } }
+    let out: Vec<std.json.Value> = []
+    for n in nodes { out.push(json_node_to_value(n)?) }
     out
 }

@@ -152,7 +152,7 @@ priv fn schema_node(name: str, physical: Option<PhysicalType>, repetition: Optio
     SchemaElement {
         phys_type: physical, type_length: .None, repetition, name: name.clone(),
         num_children: children, converted_type: .None, scale: .None, precision: .None, field_id: .None,
-        is_unsigned: false, is_non_lex_bytes: false, is_list: false,
+        is_unsigned: false, is_non_lex_bytes: false, is_list: false, is_map: false,
     }
 }
 
@@ -197,8 +197,8 @@ test "nested schema traversal validates tree shape depth and ambiguous group nam
 test "LIST shape requires standard nesting and logical LIST annotations are recognized" {
     let logical: [u8; 3] = [0x3c, 0, 0]
     let cursor = ThriftCursor.new(0, logical.len())
-    let (_, _, is_list) = decode_logical_type(logical, mut cursor, 0)?
-    assert is_list
+    let (_, _, is_list, is_map) = decode_logical_type(logical, mut cursor, 0)?
+    assert is_list && !is_map
     let file = std.enc.base64_decode_vec(LIST_FILES[0], .Standard)?
     let meta = read_metadata_slice(file)?
     let col = find_column(meta, "embedding")?
