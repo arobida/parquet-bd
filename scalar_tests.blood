@@ -22,6 +22,17 @@ fn f64s(values: [f64]) -> std.bytes.Bytes {
     body
 }
 
+fn float_file(body: [u8], rows: i64, encoding: i32, dictionary: [u8], dictionary_rows: i32) -> std.bytes.Bytes {
+    build_minimal_parquet("x", 4, 0, 0, encoding, rows, body, body.len().to_i32(), false, 0, 0, false,
+        dictionary, dictionary_rows, dictionary.len().to_i32(), false, 0, 0)
+}
+
+fn f32s(values: [f32]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    for v in values { body.push_u32_le(std.f32.to_bits(v)) }
+    body
+}
+
 fn bool_file(body: [u8], rows: i64) -> std.bytes.Bytes {
     build_minimal_parquet("x", 0, 0, 0, 0, rows, body, body.len().to_i32(), false, 0, 0, false,
         [], 0, 0, false, 0, 0)
@@ -78,6 +89,38 @@ test "DOUBLE dictionary materialization and type rejection" {
     let text = build_minimal_parquet("x", 6, 0, 0, 0, 1, [0, 0, 0, 0], 4, false, 0, 0, false, [], 0, 0, false, 0, 0)
     let result: Option<Vec<Option<f64>>> = try read_double_column_slice(text, read_metadata_slice(text)?, 0, 0)
     assert result is .None
+}
+
+test "FLOAT materialization preserves bit patterns and applies row limits" {
+    let values: [f32] = [1.5, -0.0, std.f32.from_bits(0x7f800000), std.f32.from_bits(0x7fc00001)]
+    let file = float_file(f32s(values).view_of(), 4, 0, [], 0)
+    let meta = read_metadata_slice(file)?
+    let result = read_float_column_slice(file, meta, 0, 0)?
+    for i in 0..values.len() {
+        let .Some(v) = result[i] else { assert false; return }
+        assert std.f32.to_bits(v) == std.f32.to_bits(values[i])
+    }
+    assert read_float_column_slice(file, meta, 0, 2)?.len() == 2
+}
+
+test "FLOAT dictionary materialization and type rejection" {
+    let dictionary = f32s([2.5])
+    let file = float_file([0, 6, 0], 3, 8, dictionary.view_of(), 1)
+    let expected: Vec<Option<f32>> = [.Some(2.5), .Some(2.5), .Some(2.5)]
+    assert read_float_column_slice(file, read_metadata_slice(file)?, 0, 0)? == expected
+    let text = build_minimal_parquet("x", 6, 0, 0, 0, 1, [0, 0, 0, 0], 4, false, 0, 0, false, [], 0, 0, false, 0, 0)
+    let result: Option<Vec<Option<f32>>> = try read_float_column_slice(text, read_metadata_slice(text)?, 0, 0)
+    assert result is .None
+}
+
+test "FLOAT materialization matches nullable PyArrow output" {
+    // PyArrow 22.0.0: score (float32), nullable, dictionary + Snappy DataPageV2.
+    let file = std.enc.base64_decode_vec("UEFSMRUEFSAVJEwVCBUAEgAAEDwAAMA/AAAAgAAAUEAAACBAFQYVDBUMXBUMFQQVDBUQFQQVABIcGAQAAFBAGAQAAACAFgQoBAAAUEAYBAAAAIAREQAAAAMtAgPkABUEGSw1ABgGc2NoZW1hFQIAFQglAhgFc2NvcmUAFgwZHBkcJgAcFQgZNQAGEBkYBXNjb3JlFQIWDBawARa0ASZIJggcGAQAAFBAGAQAAACAFgQoBAAAUEAYBAAAAIAREQAZLBUEFQAVAgAVABUQFQIAPCkGGSYECAAAABawARYMJggWtAEAGRwYDEFSUk9XOnNjaGVtYRisAS8vLy8vM2dBQUFBUUFBQUFBQUFLQUF3QUJnQUZBQWdBQ2dBQUFBQUJCQUFNQUFBQUNBQUlBQUFBQkFBSUFBQUFCQUFBQUFFQUFBQVVBQUFBRUFBVUFBZ0FCZ0FIQUF3QUFBQVFBQkFBQUFBQUFBRURFQUFBQUJ3QUFBQUVBQUFBQUFBQUFBVUFBQUJ6WTI5eVpRQUdBQWdBQmdBR0FBQUFBQUFCQUFBQUFBQT0AGCBwYXJxdWV0LWNwcC1hcnJvdyB2ZXJzaW9uIDIyLjAuMBkcHAAAAG4BAABQQVIx", .Standard)?
+    let meta = read_metadata_slice(file)?
+    let score_col = find_column(meta, "score")?
+    let scores: Vec<Option<f32>> = [.Some(1.5), .None, .Some(std.f32.from_bits(0x80000000)), .Some(3.25), .None, .Some(2.5)]
+    assert read_float_column_slice(file, meta, score_col, 0)? == scores
+    assert read_float_column_slice(file, meta, score_col, 3)? == scores.slice(0, 3)
 }
 
 test "BOOLEAN materialization decodes bit-packed values across bytes" {
