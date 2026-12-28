@@ -52,7 +52,19 @@ priv fn json_levels(src: [u8], maximum: u64, count: u64, mut out: Vec<u32>) fail
     decode_list_levels(src, maximum, count, mut out)?
 }
 
-priv fn prepare_json_page(hdr: PageHeader, body: [u8], codec: CompressionCodec, leaf: LeafColumn, mut sc: JsonScratch) -> JsonPage fails { Error } {
+priv fn json_repeated_definition(schema: Vec<SchemaElement>, leaf: LeafColumn) -> u64 fails { Error } {
+    let index: u64 = 0
+    let definition: u64 = 0
+    let repeated: u64 = 0
+    for name in leaf.path {
+        index = json_child(schema, index, name)?
+        if schema[index].repetition != .Some(.Required) { definition += 1 }
+        if schema[index].repetition == .Some(.Repeated) { repeated = definition }
+    }
+    repeated
+}
+
+priv fn prepare_json_page(hdr: PageHeader, body: [u8], codec: CompressionCodec, leaf: LeafColumn, repeated_definition: u64, mut sc: JsonScratch) -> JsonPage fails { Error } {
     let count = data_page_num_values(hdr)?
     if count > MAX_PAGE_VALUES { fail .SizeLimit }
     let payload = data_page_payload(hdr, body, codec, mut sc.query)?
@@ -82,15 +94,18 @@ priv fn prepare_json_page(hdr: PageHeader, body: [u8], codec: CompressionCodec, 
     }
     let non_null: u64 = 0
     let starts: u64 = 0
+    let slot_nulls: u64 = 0
     for i in 0..count {
-        if sc.definitions[i].to_u64() == leaf.max_definition { non_null += 1 }
+        let definition = sc.definitions[i].to_u64()
+        if definition == leaf.max_definition { non_null += 1 }
+        else if definition >= repeated_definition { slot_nulls += 1 }
         if sc.repetitions[i] == 0 { starts += 1 }
     }
     if hdr.page_type == .DataPageV2 {
         let .Some(h2) = hdr.data_v2 else { fail .InvalidPage }
-        // PyArrow's nested num_nulls can exclude empty-list markers; flat columns remain exact.
-        if h2.num_rows.to_u64() != starts || h2.num_nulls.to_u64() > count ||
-            leaf.max_repetition == 0 && h2.num_nulls.to_u64() != count - non_null { fail .InvalidPage }
+        // Older Arrow spaced writers count only slots under the deepest repeated ancestor.
+        let nulls = h2.num_nulls.to_u64()
+        if h2.num_rows.to_u64() != starts || nulls != count - non_null && nulls != slot_nulls { fail .InvalidPage }
     }
     JsonPage { payload, encoding, count, non_null }
 }
@@ -193,7 +208,7 @@ priv fn json_scalar(
 }
 
 priv fn read_json_chunk(
-    chunk: [u8], codec: CompressionCodec, leaf: LeafColumn, rows: u64, values: u64, take: u64,
+    chunk: [u8], codec: CompressionCodec, leaf: LeafColumn, repeated_definition: u64, rows: u64, values: u64, take: u64,
     mut sc: JsonScratch, mut events: Vec<JsonEvent>, mut event_budget: u64, mut text_budget: u64,
 ) fails { Error } {
     if values < rows || rows == 0 && values != 0 { fail .InvalidPage }
@@ -215,7 +230,7 @@ priv fn read_json_chunk(
         }
         let count = data_page_num_values(hdr)?
         if count > values - seen { fail .InvalidPage }
-        let page = prepare_json_page(hdr, body, codec, leaf, mut sc)?
+        let page = prepare_json_page(hdr, body, codec, leaf, repeated_definition, mut sc)?
         let raw = if page.payload.in_page_buf { sc.query.page_buf.view_of() } else { body }
         let payload = raw[page.payload.start..page.payload.start + page.payload.len]
         let dictionary = page.encoding == .PlainDictionary || page.encoding == .RleDictionary
@@ -369,6 +384,7 @@ priv fn read_json_leaf(
     mut event_budget: u64, mut text_budget: u64,
 ) -> Vec<std.json.Value> fails { Error } {
     let leaf = meta.leaves[col]
+    let repeated_definition = json_repeated_definition(meta.schema, leaf)?
     let out: Vec<std.json.Value> = []
     let sc = JsonScratch { query: QueryScratch.new(), definitions: [], repetitions: [] }
     for rg in 0..meta.row_groups.len() {
@@ -378,7 +394,7 @@ priv fn read_json_leaf(
         let take = if limit == 0 { rows } else { std.num.min(rows, limit - out.len()) }
         if take > MAX_LIST_LEN - out.len() { fail .SizeLimit }
         let events: Vec<JsonEvent> = []
-        read_json_chunk(file[start..start + len], codec, leaf, rows, values, take, mut sc, mut events, mut event_budget, mut text_budget)?
+        read_json_chunk(file[start..start + len], codec, leaf, repeated_definition, rows, values, take, mut sc, mut events, mut event_budget, mut text_budget)?
         out.append_move(assemble_json_rows(meta.schema, root, leaf, events, take)?)
     }
     out

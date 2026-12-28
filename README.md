@@ -10,11 +10,11 @@ see [NOTICE.md](NOTICE.md) and [LICENSE](LICENSE).
 ## Install and verify
 
 ```sh
-blood pkg add github:arobida/parquet-bd@v0.7.0 --name parquet_bd
+blood pkg add github:arobida/parquet-bd@v0.7.1 --name parquet_bd
 ```
 
 From this repository, run `blood test`, `blood check` and `blood lint`.
-The package contains 88 tests, including PyArrow fixtures and malformed-input
+The package contains 90 tests, including PyArrow fixtures and malformed-input
 controls. It is a library, not a CLI. The only dependency is Blood's pure-Blood
 `snappy` package; `package.lock` pins it to the 0.0.25 baseline.
 
@@ -69,6 +69,39 @@ For unsigned integer columns, sums and comparisons use the full unsigned value.
 Integer predicate literals are signed 64-bit values. For non-null unsigned values,
 `has_uint` marks exact `min_uint` and `max_uint` bounds. The signed fields
 `min_int` and `max_int` are also available (`has_int`) when both bounds fit in `i64`.
+
+### Nested validation and boundaries
+
+For each decoded JSON V2 page, `num_rows` must equal the number of zero
+repetition levels. `num_nulls` must equal one of two exact counts:
+
+- All definition levels below the leaf's maximum (the full Parquet null count).
+- Null slots at or above the deepest repeated ancestor's definition level.
+  Older Arrow spaced writers omit levels below this threshold: null or empty
+  ancestor lists have no leaf-array slot. Null structs and null leaves *within*
+  that ancestor still count. With no repeated ancestor, the two counts agree.
+
+No intermediate count is accepted. This is a compatibility rule, not proof of
+which writer produced a file: a corrupted header equal to the other accepted
+count cannot be distinguished. Payload decoding always uses the decoded levels,
+not the header's null count. The typed FLOAT/DOUBLE LIST readers retain their
+full-count validation.
+
+The compatibility rule follows Arrow's `MaybeCalculateValidityBits`,
+`DefLevelsToBitmap` and `CommitWriteAndCheckPageLimit` paths; see
+[Arrow 23 column_writer.cc](https://github.com/apache/arrow/blob/apache-arrow-23.0.0/cpp/src/parquet/column_writer.cc)
+and [Arrow issue 51097](https://github.com/apache/arrow/issues/51097).
+
+Metadata traversal can describe MAP-shaped and legacy repeated trees; this does
+not make them readable as JSON. JSON LISTs require an annotated, non-repeated
+LIST group with one repeated single-child group, followed by a non-repeated
+element (scalar, STRUCT or another LIST). Child names need not be `list` or
+`element`. Two-level LISTs, repeated primitives and repeated groups outside this
+shape are unsupported. A populated standard MAP reaches an unsupported repeated
+`key_value` group; there is no key/value-to-JSON-object conversion. Schema
+rejection is not eager: null ancestors or zero selected rows can avoid visiting
+an unsupported node. Flat APIs still reject selected nested/repeated columns.
+V1/V2 nested levels require RLE, not legacy BIT_PACKED level encoding.
 
 ## Modules
 

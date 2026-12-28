@@ -1,0 +1,96 @@
+namespace parquet_bd
+
+priv fn assert_json_v2_nulls(schema: Vec<SchemaElement>, expected_repeated: u64) fails { Error } {
+    let leaves = build_leaves(schema, [])?
+    let leaf = leaves[0]
+    let repeated = json_repeated_definition(schema, leaf)?
+    assert repeated == expected_repeated
+    // One row for every definition level: ancestor nulls, empty lists, null slots, value.
+    let count = leaf.max_definition + 1
+    let body = std.bytes.Bytes.new()
+    if leaf.max_repetition > 0 {
+        body.push_byte((count * 2).to_u8())
+        body.push_byte(0)
+    }
+    let rep_len = body.len()
+    for definition in 0..count {
+        body.push_byte(2)
+        body.push_byte(definition.to_u8())
+    }
+    let def_len = body.len() - rep_len
+    body.push_u32_le(42)
+    let sc = JsonScratch { query: QueryScratch.new(), definitions: [], repetitions: [] }
+    for nulls in 0..=count {
+        let hdr = PageHeader {
+            page_type: .DataPageV2,
+            compressed_page_size: body.len().to_i32(), uncompressed_page_size: body.len().to_i32(),
+            data_v1: .None, dictionary: .None, crc: .None,
+            data_v2: .Some(DataPageHeaderV2 {
+                num_values: count.to_i32(), num_rows: count.to_i32(), num_nulls: nulls.to_i32(),
+                encoding: .Plain, rep_levels_byte_length: rep_len.to_i32(),
+                def_levels_byte_length: def_len.to_i32(), is_compressed: false,
+            }),
+        }
+        let result = try prepare_json_page(hdr, body.view_of(), .Uncompressed, leaf, repeated, mut sc)
+        if nulls == leaf.max_definition || nulls == leaf.max_definition - repeated {
+            assert result.is_ok()
+        } else {
+            match result {
+                .Err(Error.InvalidPage) => (),
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "JSON V2 validates exact full and Arrow slot null counts for nested lists and structs" {
+    let schema: Vec<SchemaElement> = [
+        schema_node("root", .None, .None, .Some(1)),
+        schema_node("outer", .None, .Some(.Optional), .Some(1)),
+        schema_node("list", .None, .Some(.Repeated), .Some(1)),
+        schema_node("record", .None, .Some(.Optional), .Some(1)),
+        schema_node("value", .Some(.Int32), .Some(.Optional), .None),
+    ]
+    schema[1].is_list = true
+    assert_json_v2_nulls(schema, 2)?
+    schema[3].is_list = true
+    schema[4] = schema_node("list", .None, .Some(.Repeated), .Some(1))
+    schema.push(schema_node("value", .Some(.Int32), .Some(.Optional), .None))
+    assert_json_v2_nulls(schema, 4)?
+    let flat: Vec<SchemaElement> = [
+        schema_node("root", .None, .None, .Some(1)),
+        schema_node("record", .None, .Some(.Optional), .Some(1)),
+        schema_node("value", .Some(.Int32), .Some(.Optional), .None),
+    ]
+    assert_json_v2_nulls(flat, 0)?
+}
+
+test "JSON rejects populated MAP-shaped and nonstandard repeated trees" {
+    let schema: Vec<SchemaElement> = [
+        schema_node("root", .None, .None, .Some(1)),
+        schema_node("map", .None, .Some(.Optional), .Some(1)),
+        schema_node("key_value", .None, .Some(.Repeated), .Some(2)),
+        schema_node("key", .Some(.Int32), .Some(.Required), .None),
+        schema_node("value", .Some(.Int32), .Some(.Optional), .None),
+    ]
+    let leaves = build_leaves(schema, [])?
+    let events: Vec<JsonEvent> = [JsonEvent {
+        repetition: 0, definition: 2, value: std.json.Value.from_i64(42),
+    }]
+    let map = try assemble_json_rows(schema, 1, leaves[0], events, 1)
+    match map {
+        .Err(Error.UnsupportedSchema { .. }) => (),
+        _ => assert false,
+    }
+    // A two-level LIST has a repeated primitive instead of a repeated single-child group.
+    schema[1].is_list = true
+    schema[2] = schema_node("element", .Some(.Int32), .Some(.Repeated), .None)
+    schema.pop()?
+    schema.pop()?
+    let legacy_leaves = build_leaves(schema, [])?
+    let legacy = try assemble_json_rows(schema, 1, legacy_leaves[0], events, 1)
+    match legacy {
+        .Err(Error.UnsupportedSchema { .. }) => (),
+        _ => assert false,
+    }
+}
