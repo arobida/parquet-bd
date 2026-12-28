@@ -162,3 +162,130 @@ test "INT32 DOUBLE and BOOLEAN materialization matches nullable PyArrow output" 
     assert read_bool_column_slice(file, meta, active_col, 0)? == actives
     assert read_double_column_slice(file, meta, score_col, 3)? == scores.slice(0, 3)
 }
+
+fn int96_body(nanos: [i64], days: [i64]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    for i in 0..nanos.len() {
+        body.push_u64_le(nanos[i].to_u64())
+        body.push_u32_le(days[i].to_u64().to_u32())
+    }
+    body
+}
+
+fn int96_file(body: [u8], rows: i64, rep: i32) -> std.bytes.Bytes {
+    build_minimal_parquet("x", 3, rep, 0, 0, rows, body, body.len().to_i32(), false, 0, 0, false, [], 0, 0, false, 0, 0)
+}
+
+// V1 optional page body: 1 bit-packed definition-level group (LSB-first mask) then plain values.
+fn nullable_body(mask: u8, values: [u8]) -> std.bytes.Bytes {
+    let defs = std.bytes.Bytes.new()
+    defs.push_byte(3u8)
+    defs.push_byte(mask)
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(defs.len().to_u32())
+    body.push_bytes(defs.view_of())
+    body.push_bytes(values)
+    body
+}
+
+fn fixed_len_file(body: [u8], rows: i64, width: i32, rep: i32) -> std.bytes.Bytes {
+    let base = build_minimal_parquet("x", 7, rep, 0, 0, rows, body, body.len().to_i32(), false, 0, 0, false, [], 0, 0, false, 0, 0)
+    let src = base.view_of()
+    // build_minimal_parquet omits SchemaElement.type_length (field 2); splice it into the leaf element.
+    let repzz: u8 = if rep == 1 { 2 } else { 0 }
+    let pat: [u8] = [0x15, 0x0e, 0x25, repzz, 0x18, 0x01, 0x78, 0x00]
+    let at: i64 = -1
+    for i in 0..(src.len() - 7) {
+        if src[i] == pat[0] && src[i + 1] == pat[1] && src[i + 2] == pat[2] && src[i + 3] == pat[3]
+            && src[i + 4] == pat[4] && src[i + 5] == pat[5] && src[i + 6] == pat[6] && src[i + 7] == pat[7] {
+            at = i.to_i64()
+            break
+        }
+    }
+    assert at >= 0
+    let pos: u64 = at.to_u64()
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(src[0..pos + 2])
+    let sep = std.bytes.Bytes.new()
+    sep.push_byte(0x15u8)
+    push_uvarint(mut sep, zigzag_i64(width.to_i64()))
+    out.push_bytes(sep.view_of())
+    out.push_byte(0x15u8)
+    out.push_bytes(src[pos + 3..src.len() - 8])
+    let old_footer: u64 = std.bytes.load_u32_le(src, src.len() - 8).to_u64()
+    out.push_u32_le((old_footer + sep.len()).to_u32())
+    out.push_bytes([0x50u8, 0x41u8, 0x52u8, 0x31u8])
+    out
+}
+
+test "INT96 materialization converts to epoch nanos and applies row limits" {
+    let nanos: [i64] = [0, 86399999999999, 85636854775807, 12345]
+    let days: [i64] = [2440588, 2440587, 2547339, 2440588]
+    let file = int96_file(int96_body(nanos, days).view_of(), 4, 0)
+    let meta = read_metadata_slice(file)?
+    let expected: Vec<Option<i64>> = [.Some(0), .Some(-1), .Some(9223372036854775807), .Some(12345)]
+    assert read_int96_column_slice(file, meta, 0, 0)? == expected
+    assert read_int96_column_slice(file, meta, 0, 2)? == expected.slice(0, 2)
+    // Truncated PLAIN value (11 bytes for 1 row).
+    let short = int96_file([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1, 0)
+    let result: Option<Vec<Option<i64>>> = try read_int96_column_slice(short, read_metadata_slice(short)?, 0, 0)
+    assert result is .None
+    // Dictionary page rejected.
+    let dict = build_minimal_parquet("x", 3, 0, 0, 0, 1, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 12, false, 0, 0, false,
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1, 12, false, 0, 0)
+    let result: Option<Vec<Option<i64>>> = try read_int96_column_slice(dict, read_metadata_slice(dict)?, 0, 0)
+    assert result is .None
+    // Wrong physical type rejected.
+    let dbl = double_file([0, 0, 0, 0, 0, 0, 0, 0], 1, 0, [], 0)
+    let result: Option<Vec<Option<i64>>> = try read_int96_column_slice(dbl, read_metadata_slice(dbl)?, 0, 0)
+    assert result is .None
+}
+
+test "INT96 materialization preserves nulls in optional columns" {
+    let nanos: [i64] = [0, 86399999999999, 12345]
+    let days: [i64] = [2440588, 2440587, 2440588]
+    let body = nullable_body(0x0b, int96_body(nanos, days).view_of())
+    let file = int96_file(body.view_of(), 4, 1)
+    let meta = read_metadata_slice(file)?
+    assert read_int96_column_slice(file, meta, 0, 0)? == [.Some(0), .Some(-1), .None, .Some(12345)]
+    assert read_int96_column_slice(file, meta, 0, 3)?.len() == 3
+    assert read_int96_column_slice(file, meta, 0, 3)?[2] is .None
+}
+
+test "FIXED_LEN_BYTE_ARRAY materialization preserves bytes and applies row limits" {
+    let raw: [u8] = [1, 2, 3, 4, 255, 0]
+    let file = fixed_len_file(raw, 3, 2, 0)
+    let meta = read_metadata_slice(file)?
+    assert meta.leaves[0].type_length == 2
+    let result = read_fixed_len_binary_column_slice(file, meta, 0, 0)?
+    assert result.len() == 3
+    let want: [[u8]] = [[1, 2], [3, 4], [255, 0]]
+    for i in 0..3 {
+        let .Some(v) = result[i] else { assert false; return }
+        assert std.bytes.eq(v.view_of(), want[i])
+    }
+    assert read_fixed_len_binary_column_slice(file, meta, 0, 2)?.len() == 2
+    // Optional column with a null row (mask 0b101).
+    let obody = nullable_body(0x05, [9, 8, 7, 6])
+    let ofile = fixed_len_file(obody.view_of(), 3, 2, 1)
+    let ometa = read_metadata_slice(ofile)?
+    let ores = read_fixed_len_binary_column_slice(ofile, ometa, 0, 0)?
+    assert ores.len() == 3
+    let .Some(v0) = ores[0] else { assert false; return }
+    assert std.bytes.eq(v0.view_of(), [9, 8])
+    assert ores[1] is .None
+    let .Some(v2) = ores[2] else { assert false; return }
+    assert std.bytes.eq(v2.view_of(), [7, 6])
+    // Missing type_length (0) rejected.
+    let nolen = build_minimal_parquet("x", 7, 0, 0, 0, 1, [1, 2], 2, false, 0, 0, false, [], 0, 0, false, 0, 0)
+    let result: Option<Vec<Option<std.bytes.Bytes>>> = try read_fixed_len_binary_column_slice(nolen, read_metadata_slice(nolen)?, 0, 0)
+    assert result is .None
+    // Truncated PLAIN value (3 bytes for width 2, 1 row).
+    let short = fixed_len_file([1, 2, 3], 1, 2, 0)
+    let result: Option<Vec<Option<std.bytes.Bytes>>> = try read_fixed_len_binary_column_slice(short, read_metadata_slice(short)?, 0, 0)
+    assert result is .None
+    // Wrong physical type rejected.
+    let i32f = int32_file([1, 0, 0, 0], 1, 0, [], 0)
+    let result: Option<Vec<Option<std.bytes.Bytes>>> = try read_fixed_len_binary_column_slice(i32f, read_metadata_slice(i32f)?, 0, 0)
+    assert result is .None
+}
