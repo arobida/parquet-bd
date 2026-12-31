@@ -3,20 +3,20 @@
 Pure-Blood, byte-slice Apache Parquet columnar reader (`namespace parquet_bd`) with Thrift
 TCompactProtocol metadata decoding, row-group statistics pruning, and bounded allocation guards.
 
-**Status:** early (alpha) · Blood 0.0.27 · `caps: []` (no host I/O) · zero `unsafe` · zero FFI.
+**Status:** early (alpha) · Blood 0.0.28 · `caps: []` (no host I/O) · zero `unsafe` · zero FFI.
 Derived from Blood's Parquet reader with additional column materialization;
 see [NOTICE.md](NOTICE.md) and [LICENSE](LICENSE).
 
 ## Install and verify
 
 ```sh
-blood pkg add github:arobida/parquet-bd@v0.8.1 --name parquet_bd
+blood pkg add github:arobida/parquet-bd@v0.8.2 --name parquet_bd
 ```
 
 From this repository, run `blood test`, `blood check` and `blood lint`.
 The package contains 91 tests, including PyArrow fixtures and malformed-input
 controls. It is a library, not a CLI. The only dependency is Blood's pure-Blood
-`snappy` package; `package.lock` pins it to the 0.0.27 baseline.
+`snappy` package; `package.lock` pins it to the 0.0.28 baseline.
 
 ## Usage
 
